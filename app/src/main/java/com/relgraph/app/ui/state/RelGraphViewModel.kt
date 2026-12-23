@@ -164,11 +164,7 @@ class RelGraphViewModel(
                 val shouldLockOnColdStart = !_uiState.value.isInitialized && validActive?.hasPinLock == true
 
                 val nextActiveId = validActive?.id
-                if (nextActiveId != activeWorkspaceIdFlow.value) {
-                    activeWorkspaceIdFlow.value = validActive?.workspaceId
-                } else if (validActive?.workspaceId != activeWorkspaceIdFlow.value) {
-                    activeWorkspaceIdFlow.value = validActive?.workspaceId
-                }
+                activeWorkspaceIdFlow.value = validActive?.workspaceId
 
                 _uiState.update { state ->
                     state.copy(
@@ -187,7 +183,7 @@ class RelGraphViewModel(
                     )
                 }
 
-                if (shouldLockOnColdStart && validActive != null) {
+                if (shouldLockOnColdStart) {
                     refreshLockoutCountdown(validActive.id)
                 }
 

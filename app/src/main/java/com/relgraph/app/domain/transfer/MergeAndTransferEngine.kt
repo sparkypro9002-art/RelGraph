@@ -80,7 +80,6 @@ object MergeAndTransferEngine {
         var cleaned = rawName
             .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
             .trim()
-            .trim('.')
 
         // Strip trailing .relgraph.json or .json repeatedly so we never produce .relgraph.json.json
         var stripping = true
@@ -88,15 +87,15 @@ object MergeAndTransferEngine {
             val lower = cleaned.lowercase()
             stripping = when {
                 lower.endsWith(".relgraph.json") -> {
-                    cleaned = cleaned.dropLast(".relgraph.json".length).trim().trim('.')
+                    cleaned = cleaned.dropLast(".relgraph.json".length).trim()
                     true
                 }
                 lower.endsWith(".json") -> {
-                    cleaned = cleaned.dropLast(".json".length).trim().trim('.')
+                    cleaned = cleaned.dropLast(".json".length).trim()
                     true
                 }
                 lower.endsWith(".relgraph") -> {
-                    cleaned = cleaned.dropLast(".relgraph".length).trim().trim('.')
+                    cleaned = cleaned.dropLast(".relgraph".length).trim()
                     true
                 }
                 else -> false
@@ -104,6 +103,8 @@ object MergeAndTransferEngine {
         }
 
         val safeBase = cleaned
+            .trim('.')
+            .trim()
             .replace(Regex("\\s+"), "-")
             .take(64)
             .ifBlank { "relgraph-export" }
