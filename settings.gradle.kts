@@ -4,11 +4,6 @@ pluginManagement {
         mavenCentral()
         google {
             content {
-                includeGroupByRegex("com\\.android.*")
-                includeGroupByRegex("com\\.google\\.android.*")
-                includeGroupByRegex("com\\.google\\.firebase.*")
-                includeGroupByRegex("com\\.google\\.gms.*")
-                includeGroupByRegex("androidx.*")
                 excludeGroup("com.google.devtools.ksp")
             }
         }
