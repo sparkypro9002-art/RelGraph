@@ -72,7 +72,8 @@ fun SettingsScreen(
 
     val biometricAvailable = remember(activity) {
         BiometricManager.from(activity).canAuthenticate(
-            BiometricManager.BIOMETRIC_STRONG or BiometricManager.BIOMETRIC_WEAK
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.BIOMETRIC_WEAK
         ) == BiometricManager.BIOMETRIC_SUCCESS
     }
 
