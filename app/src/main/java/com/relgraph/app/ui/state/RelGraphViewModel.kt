@@ -1,0 +1,966 @@
+package com.relgraph.app.ui.state
+
+import android.net.Uri
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.relgraph.app.data.repository.RelGraphRepository
+import com.relgraph.app.domain.graph.GraphLayoutEngine
+import com.relgraph.app.domain.graph.GraphLayoutResult
+import com.relgraph.app.domain.graph.PathAndKinshipEngine
+import com.relgraph.app.domain.graph.PathResult
+import com.relgraph.app.domain.graph.ValidationResult
+import com.relgraph.app.domain.model.DEFAULT_CIRCLE_TAGS
+import com.relgraph.app.domain.model.GraphFilter
+import com.relgraph.app.domain.model.LayoutMode
+import com.relgraph.app.domain.model.PersonNode
+import com.relgraph.app.domain.model.RelationEdge
+import com.relgraph.app.domain.model.RelationType
+import com.relgraph.app.domain.model.UserProfile
+import com.relgraph.app.domain.model.Workspace
+import com.relgraph.app.domain.security.PinSecurity
+import com.relgraph.app.domain.transfer.ConflictResolution
+import com.relgraph.app.domain.transfer.ImportCommitSummary
+import com.relgraph.app.domain.transfer.MergeAndTransferEngine
+import com.relgraph.app.domain.transfer.MergePreviewPlan
+import com.relgraph.app.domain.transfer.NodeMergePlan
+import com.relgraph.app.domain.transfer.TransferEnvelope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class ExportConfig(
+    val branchRootId: String? = null,
+    val branchMaxDepth: Int = 2,
+    val encrypt: Boolean = false,
+    val password: String = ""
+)
+
+data class ImportUiState(
+    val envelope: TransferEnvelope? = null,
+    val awaitingPassword: Boolean = false,
+    val passwordError: String? = null,
+    val previewPlan: MergePreviewPlan? = null,
+    val resolutions: Map<String, ConflictResolution> = emptyMap(),
+    val lastSummary: ImportCommitSummary? = null,
+    val errorMessage: String? = null,
+    val isBusy: Boolean = false
+)
+
+data class WorkspaceStats(
+    val nodeCount: Int = 0,
+    val edgeCount: Int = 0,
+    val clusterCount: Int = 0
+)
+
+data class RelGraphUiState(
+    val isInitialized: Boolean = false,
+    val workspaces: List<Workspace> = emptyList(),
+    val profiles: List<UserProfile> = emptyList(),
+    val workspaceNodeCounts: Map<String, Int> = emptyMap(),
+    val activeProfileId: String? = null,
+    val isProfileLocked: Boolean = false,
+    val allNodes: List<PersonNode> = emptyList(),
+    val allEdges: List<RelationEdge> = emptyList(),
+    val visibleNodes: List<PersonNode> = emptyList(),
+    val visibleEdges: List<RelationEdge> = emptyList(),
+    val layoutMode: LayoutMode = LayoutMode.TREE,
+    val layoutResult: GraphLayoutResult = GraphLayoutResult(
+        positions = emptyMap(),
+        bounds = com.relgraph.app.domain.graph.GraphBounds(0f, 0f, 0f, 0f)
+    ),
+    val filter: GraphFilter = GraphFilter(),
+    val availableCircleTags: List<String> = DEFAULT_CIRCLE_TAGS,
+    val selectedNodeId: String? = null,
+    val highlightedPath: PathResult? = null,
+    val fitAllRequestToken: Int = 0,
+    val centerOnNodeRequest: Pair<String, Int>? = null,
+    val thumbnails: Map<String, ImageBitmap> = emptyMap(),
+    val stats: WorkspaceStats = WorkspaceStats(),
+    val pinLockoutRemainingSec: Int = 0,
+    val pinError: String? = null,
+    val pendingUnlockProfileId: String? = null,
+    val exportConfig: ExportConfig = ExportConfig(),
+    val importState: ImportUiState = ImportUiState(),
+    val isLaunchingExternalPicker: Boolean = false,
+    val sharedWorkspaceCandidateNodes: Map<String, List<PersonNode>> = emptyMap(),
+    val lastNodeMergeSummary: NodeMergePlan? = null
+) {
+    val activeProfile: UserProfile?
+        get() = profiles.firstOrNull { it.id == activeProfileId }
+
+    val activeWorkspace: Workspace?
+        get() {
+            val wsId = activeProfile?.workspaceId ?: return null
+            return workspaces.firstOrNull { it.id == wsId }
+        }
+
+    val selectedNode: PersonNode?
+        get() = allNodes.firstOrNull { it.id == selectedNodeId }
+
+    val rootNode: PersonNode?
+        get() {
+            val rootId = activeProfile?.rootPersonId ?: return null
+            return allNodes.firstOrNull { it.id == rootId }
+        }
+}
+
+sealed class UiEvent {
+    data class ShowMessage(val message: String) : UiEvent()
+    data class NavigateToGraph(val fitAll: Boolean = false) : UiEvent()
+    data object NavigateToProfiles : UiEvent()
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class RelGraphViewModel(
+    val repository: RelGraphRepository
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(
+        RelGraphUiState(
+            availableCircleTags = repository.getCustomCircleTags()
+        )
+    )
+    val uiState: StateFlow<RelGraphUiState> = _uiState.asStateFlow()
+
+    private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 8)
+    val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+    private val activeWorkspaceIdFlow = MutableStateFlow<String?>(null)
+    private var lockoutTimerJob: Job? = null
+    private var layoutJob: Job? = null
+    private var isLaunchingPickerFlag = false
+
+    init {
+        observeGlobalData()
+        observeWorkspaceGraph()
+    }
+
+    private fun observeGlobalData() {
+        viewModelScope.launch {
+            combine(
+                repository.observeWorkspaces(),
+                repository.observeProfiles(),
+                repository.observeWorkspaceNodeCounts()
+            ) { workspaces, profiles, counts ->
+                Triple(workspaces, profiles, counts)
+            }.collect { (workspaces, profiles, counts) ->
+                val currentActiveId = _uiState.value.activeProfileId ?: repository.getActiveProfileId()
+                val validActive = profiles.firstOrNull { it.id == currentActiveId }
+                val shouldLockOnColdStart = !_uiState.value.isInitialized && validActive?.hasPinLock == true
+
+                val nextActiveId = validActive?.id
+                if (nextActiveId != activeWorkspaceIdFlow.value) {
+                    activeWorkspaceIdFlow.value = validActive?.workspaceId
+                } else if (validActive?.workspaceId != activeWorkspaceIdFlow.value) {
+                    activeWorkspaceIdFlow.value = validActive?.workspaceId
+                }
+
+                _uiState.update { state ->
+                    state.copy(
+                        isInitialized = true,
+                        workspaces = workspaces,
+                        profiles = profiles,
+                        workspaceNodeCounts = counts,
+                        activeProfileId = nextActiveId,
+                        isProfileLocked = when {
+                            validActive == null -> false
+                            shouldLockOnColdStart -> true
+                            !validActive.hasPinLock -> false
+                            else -> state.isProfileLocked
+                        },
+                        pendingUnlockProfileId = if (shouldLockOnColdStart) validActive?.id else state.pendingUnlockProfileId
+                    )
+                }
+
+                if (shouldLockOnColdStart && validActive != null) {
+                    refreshLockoutCountdown(validActive.id)
+                }
+
+                // Pre-load profile avatar thumbnails on IO
+                val profileAvatars = profiles.mapNotNull { it.avatarPath }.distinct()
+                if (profileAvatars.isNotEmpty()) {
+                    loadThumbnailsAsync(profileAvatars)
+                }
+            }
+        }
+    }
+
+    private fun observeWorkspaceGraph() {
+        viewModelScope.launch {
+            activeWorkspaceIdFlow
+                .distinctUntilChanged()
+                .flatMapLatest { workspaceId ->
+                    if (workspaceId == null) {
+                        flowOf(emptyList<PersonNode>() to emptyList<RelationEdge>())
+                    } else {
+                        combine(
+                            repository.observeNodes(workspaceId),
+                            repository.observeEdges(workspaceId)
+                        ) { nodes, edges -> nodes to edges }
+                    }
+                }
+                .collect { (nodes, edges) ->
+                    _uiState.update { state ->
+                        val keptSelected = state.selectedNodeId?.takeIf { id -> nodes.any { it.id == id } }
+                        val keptPath = state.highlightedPath?.takeIf { path ->
+                            path.nodeIds.all { id -> nodes.any { it.id == id } }
+                        }
+                        state.copy(
+                            allNodes = nodes,
+                            allEdges = edges,
+                            selectedNodeId = keptSelected,
+                            highlightedPath = keptPath
+                        )
+                    }
+                    recomputeFilteredGraphAndLayout()
+                    val avatarPaths = nodes.mapNotNull { it.avatarPath }.distinct()
+                    if (avatarPaths.isNotEmpty()) {
+                        loadThumbnailsAsync(avatarPaths)
+                    }
+                }
+        }
+    }
+
+    private fun recomputeFilteredGraphAndLayout() {
+        layoutJob?.cancel()
+        val snapshot = _uiState.value
+        val nodes = snapshot.allNodes
+        val edges = snapshot.allEdges
+        val filter = snapshot.filter
+        val mode = snapshot.layoutMode
+        val centerId = snapshot.selectedNodeId ?: snapshot.activeProfile?.rootPersonId ?: nodes.firstOrNull()?.id
+
+        layoutJob = viewModelScope.launch(Dispatchers.Default) {
+            val ego = PathAndKinshipEngine.computeEgoSubgraph(
+                nodes = nodes,
+                edges = edges,
+                centerId = centerId,
+                maxDepth = filter.maxDepth,
+                allowedTags = filter.allowedTags,
+                familyOnly = filter.familyOnly
+            )
+
+            val query = filter.searchQuery.trim().lowercase()
+            val finalNodes = if (query.isEmpty()) {
+                ego.nodes
+            } else {
+                ego.nodes.filter { node ->
+                    node.fullName.lowercase().contains(query) ||
+                        node.nickname.lowercase().contains(query) ||
+                        node.location.lowercase().contains(query) ||
+                        node.circleTags.any { it.lowercase().contains(query) }
+                }
+            }
+            val finalNodeIds = finalNodes.mapTo(mutableSetOf()) { it.id }
+            val finalEdges = ego.edges.filter { it.sourceId in finalNodeIds && it.targetId in finalNodeIds }
+
+            val layoutResult = GraphLayoutEngine.computeLayout(finalNodes, finalEdges, mode)
+            val clusterCount = PathAndKinshipEngine.computeConnectedClusterCount(nodes, edges)
+
+            _uiState.update { state ->
+                state.copy(
+                    visibleNodes = finalNodes,
+                    visibleEdges = finalEdges,
+                    layoutResult = layoutResult,
+                    stats = WorkspaceStats(
+                        nodeCount = nodes.size,
+                        edgeCount = edges.size,
+                        clusterCount = clusterCount
+                    )
+                )
+            }
+        }
+    }
+
+    private fun loadThumbnailsAsync(paths: List<String>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val currentMap = _uiState.value.thumbnails.toMutableMap()
+            var changed = false
+            for (path in paths) {
+                val cached = repository.avatarStorage.getCachedThumbnail(path)
+                if (cached != null) {
+                    if (currentMap[path] !== cached) {
+                        currentMap[path] = cached
+                        changed = true
+                    }
+                } else {
+                    val loaded = repository.avatarStorage.loadThumbnail(path)
+                    if (loaded != null) {
+                        currentMap[path] = loaded
+                        changed = true
+                    } else if (currentMap.remove(path) != null) {
+                        changed = true
+                    }
+                }
+            }
+            if (changed) {
+                _uiState.update { it.copy(thumbnails = currentMap) }
+            }
+        }
+    }
+
+    fun setLaunchingExternalPicker(launching: Boolean) {
+        isLaunchingPickerFlag = launching
+        _uiState.update { it.copy(isLaunchingExternalPicker = launching) }
+    }
+
+    fun onActivityStopped(isChangingConfigurations: Boolean) {
+        if (isChangingConfigurations || isLaunchingPickerFlag) return
+        val active = _uiState.value.activeProfile
+        if (active?.hasPinLock == true) {
+            _uiState.update {
+                it.copy(
+                    isProfileLocked = true,
+                    pendingUnlockProfileId = active.id,
+                    pinError = null
+                )
+            }
+            refreshLockoutCountdown(active.id)
+        }
+    }
+
+    fun onActivityResumed() {
+        if (isLaunchingPickerFlag) {
+            setLaunchingExternalPicker(false)
+        }
+        val targetId = _uiState.value.pendingUnlockProfileId ?: _uiState.value.activeProfileId
+        if (targetId != null && _uiState.value.isProfileLocked) {
+            refreshLockoutCountdown(targetId)
+        }
+    }
+
+    fun loadWorkspaceNodesForSharedPicker(workspaceId: String) {
+        viewModelScope.launch {
+            val nodes = repository.getNodesOnce(workspaceId)
+            _uiState.update { state ->
+                state.copy(
+                    sharedWorkspaceCandidateNodes = state.sharedWorkspaceCandidateNodes + (workspaceId to nodes)
+                )
+            }
+        }
+    }
+
+    fun selectProfile(profile: UserProfile) {
+        if (profile.hasPinLock) {
+            _uiState.update {
+                it.copy(
+                    pendingUnlockProfileId = profile.id,
+                    pinError = null
+                )
+            }
+            refreshLockoutCountdown(profile.id)
+        } else {
+            activateUnlockedProfile(profile)
+        }
+    }
+
+    fun cancelPendingUnlock() {
+        lockoutTimerJob?.cancel()
+        _uiState.update {
+            it.copy(
+                pendingUnlockProfileId = null,
+                pinError = null,
+                pinLockoutRemainingSec = 0
+            )
+        }
+    }
+
+    fun submitPinForPendingProfile(pin: String) {
+        val targetId = _uiState.value.pendingUnlockProfileId ?: return
+        val profile = _uiState.value.profiles.firstOrNull { it.id == targetId } ?: return
+        val snapshot = repository.getLockoutSnapshot(targetId)
+        val now = System.currentTimeMillis()
+        if (snapshot.isLockedOut(now)) {
+            refreshLockoutCountdown(targetId)
+            return
+        }
+
+        val ok = PinSecurity.verifyPin(pin, profile.pinHash, profile.pinSalt)
+        if (ok) {
+            repository.recordSuccessfulPin(targetId)
+            lockoutTimerJob?.cancel()
+            _uiState.update { it.copy(pinError = null, pinLockoutRemainingSec = 0) }
+            activateUnlockedProfile(profile)
+        } else {
+            val updated = repository.recordFailedPin(targetId)
+            if (updated.isLockedOut(System.currentTimeMillis())) {
+                _uiState.update { it.copy(pinError = "Too many attempts. Locked for 30 seconds.") }
+                refreshLockoutCountdown(targetId)
+            } else {
+                val left = (PinSecurity.MAX_FAILED_ATTEMPTS - updated.failedAttempts).coerceAtLeast(1)
+                _uiState.update { it.copy(pinError = "Incorrect PIN. $left attempt(s) left.") }
+            }
+        }
+    }
+
+    fun unlockPendingProfileWithBiometric() {
+        val targetId = _uiState.value.pendingUnlockProfileId ?: return
+        val profile = _uiState.value.profiles.firstOrNull { it.id == targetId } ?: return
+        repository.recordSuccessfulPin(targetId)
+        lockoutTimerJob?.cancel()
+        _uiState.update { it.copy(pinError = null, pinLockoutRemainingSec = 0) }
+        activateUnlockedProfile(profile)
+    }
+
+    private fun activateUnlockedProfile(profile: UserProfile) {
+        repository.setActiveProfileId(profile.id)
+        val workspaceChanged = activeWorkspaceIdFlow.value != profile.workspaceId
+        activeWorkspaceIdFlow.value = profile.workspaceId
+        _uiState.update { state ->
+            state.copy(
+                activeProfileId = profile.id,
+                pendingUnlockProfileId = null,
+                isProfileLocked = false,
+                pinError = null,
+                pinLockoutRemainingSec = 0,
+                selectedNodeId = if (workspaceChanged) null else state.selectedNodeId,
+                highlightedPath = if (workspaceChanged) null else state.highlightedPath,
+                filter = if (workspaceChanged) GraphFilter() else state.filter,
+                fitAllRequestToken = state.fitAllRequestToken + 1
+            )
+        }
+        _events.tryEmit(UiEvent.NavigateToGraph(fitAll = true))
+    }
+
+    private fun refreshLockoutCountdown(profileId: String) {
+        lockoutTimerJob?.cancel()
+        val initial = repository.getLockoutSnapshot(profileId)
+        val now = System.currentTimeMillis()
+        if (!initial.isLockedOut(now)) {
+            _uiState.update { it.copy(pinLockoutRemainingSec = 0) }
+            return
+        }
+        lockoutTimerJob = viewModelScope.launch {
+            while (true) {
+                val remaining = repository.getLockoutSnapshot(profileId)
+                    .remainingLockoutSeconds(System.currentTimeMillis())
+                _uiState.update { it.copy(pinLockoutRemainingSec = remaining) }
+                if (remaining <= 0) {
+                    _uiState.update { it.copy(pinError = null) }
+                    break
+                }
+                delay(500L)
+            }
+        }
+    }
+
+    fun createProfile(
+        displayName: String,
+        avatarColorHex: Long,
+        existingWorkspaceId: String?,
+        existingRootPersonId: String?,
+        newRootPersonName: String?,
+        pin: String?,
+        biometricEnabled: Boolean,
+        avatarUri: Uri?
+    ) {
+        viewModelScope.launch {
+            val savedAvatar = if (avatarUri != null) {
+                repository.avatarStorage.saveAvatarFromUri(avatarUri)
+            } else {
+                null
+            }
+            val profile = repository.createProfile(
+                displayName = displayName,
+                avatarColorHex = avatarColorHex,
+                existingWorkspaceId = existingWorkspaceId,
+                existingRootPersonId = existingRootPersonId,
+                newRootPersonName = newRootPersonName,
+                pin = pin,
+                biometricEnabled = biometricEnabled,
+                privacyFlagSecure = false,
+                avatarPath = savedAvatar
+            )
+            activateUnlockedProfile(profile)
+            _events.tryEmit(UiEvent.ShowMessage("Profile '${profile.displayName}' ready."))
+        }
+    }
+
+    fun updateProfileDetails(profile: UserProfile, newDisplayName: String, newColorHex: Long, newAvatarUri: Uri?) {
+        viewModelScope.launch {
+            val avatarPath = if (newAvatarUri != null) {
+                repository.avatarStorage.saveAvatarFromUri(newAvatarUri) ?: profile.avatarPath
+            } else {
+                profile.avatarPath
+            }
+            repository.updateProfile(
+                profile.copy(
+                    displayName = newDisplayName.trim(),
+                    avatarColorHex = newColorHex,
+                    avatarPath = avatarPath
+                )
+            )
+            if (newAvatarUri != null && avatarPath != null) {
+                _uiState.update { state -> state.copy(thumbnails = state.thumbnails - avatarPath) }
+                loadThumbnailsAsync(listOf(avatarPath))
+            }
+            _events.tryEmit(UiEvent.ShowMessage("Profile updated."))
+        }
+    }
+
+    fun deleteProfile(profileId: String) {
+        viewModelScope.launch {
+            val wasActive = _uiState.value.activeProfileId == profileId
+            repository.deleteProfile(profileId)
+            if (wasActive) {
+                repository.setActiveProfileId(null)
+                activeWorkspaceIdFlow.value = null
+                _uiState.update {
+                    it.copy(
+                        activeProfileId = null,
+                        isProfileLocked = false,
+                        selectedNodeId = null,
+                        highlightedPath = null,
+                        allNodes = emptyList(),
+                        allEdges = emptyList(),
+                        visibleNodes = emptyList(),
+                        visibleEdges = emptyList()
+                    )
+                }
+                _events.tryEmit(UiEvent.NavigateToProfiles)
+            }
+            _events.tryEmit(UiEvent.ShowMessage("Profile deleted."))
+        }
+    }
+
+    fun setLayoutMode(mode: LayoutMode) {
+        _uiState.update { it.copy(layoutMode = mode) }
+        recomputeFilteredGraphAndLayout()
+    }
+
+    fun updateFilter(filter: GraphFilter) {
+        _uiState.update { it.copy(filter = filter) }
+        recomputeFilteredGraphAndLayout()
+    }
+
+    fun selectNode(nodeId: String?) {
+        _uiState.update { it.copy(selectedNodeId = nodeId) }
+        if (_uiState.value.filter.maxDepth != null) {
+            recomputeFilteredGraphAndLayout()
+        }
+    }
+
+    fun requestFitAll() {
+        _uiState.update { it.copy(fitAllRequestToken = it.fitAllRequestToken + 1) }
+    }
+
+    fun requestCenterOnMe() {
+        val rootId = _uiState.value.activeProfile?.rootPersonId
+            ?: _uiState.value.visibleNodes.firstOrNull()?.id
+            ?: return
+        val nextToken = (_uiState.value.centerOnNodeRequest?.second ?: 0) + 1
+        _uiState.update { it.copy(centerOnNodeRequest = rootId to nextToken, selectedNodeId = rootId) }
+    }
+
+    fun computeRelationToActiveUser(targetNodeId: String): PathResult? {
+        val state = _uiState.value
+        val rootId = state.activeProfile?.rootPersonId ?: return null
+        return PathAndKinshipEngine.findShortestPath(
+            nodes = state.allNodes,
+            edges = state.allEdges,
+            fromId = rootId,
+            toId = targetNodeId,
+            fromDisplayName = "Me"
+        )
+    }
+
+    fun computePathBetween(fromId: String, toId: String): PathResult? {
+        val state = _uiState.value
+        val fromName = if (fromId == state.activeProfile?.rootPersonId) {
+            "Me"
+        } else {
+            state.allNodes.firstOrNull { it.id == fromId }?.displayLabel ?: "Start"
+        }
+        return PathAndKinshipEngine.findShortestPath(
+            nodes = state.allNodes,
+            edges = state.allEdges,
+            fromId = fromId,
+            toId = toId,
+            fromDisplayName = fromName
+        )
+    }
+
+    fun highlightPathOnGraph(path: PathResult?) {
+        _uiState.update { state ->
+            val firstId = path?.nodeIds?.firstOrNull()
+            state.copy(
+                highlightedPath = path,
+                fitAllRequestToken = state.fitAllRequestToken + 1,
+                selectedNodeId = firstId ?: state.selectedNodeId
+            )
+        }
+        if (path != null) {
+            _events.tryEmit(UiEvent.NavigateToGraph(fitAll = true))
+        }
+    }
+
+    fun clearHighlightedPath() {
+        _uiState.update { it.copy(highlightedPath = null) }
+    }
+
+    fun savePersonNode(
+        node: PersonNode,
+        avatarUri: Uri?,
+        removeAvatar: Boolean = false,
+        setAsRoot: Boolean = false
+    ) {
+        viewModelScope.launch {
+            val activeProfileId = _uiState.value.activeProfileId
+            val oldPath = node.avatarPath
+            val updatedAvatar = when {
+                removeAvatar -> null
+                avatarUri != null -> repository.avatarStorage.saveAvatarFromUri(avatarUri) ?: oldPath
+                else -> oldPath
+            }
+            val finalNode = node.copy(avatarPath = updatedAvatar)
+            repository.upsertPersonNode(
+                node = finalNode,
+                setAsRootForProfileId = if (setAsRoot) activeProfileId else null
+            )
+            if (oldPath != null && oldPath != updatedAvatar) {
+                _uiState.update { state -> state.copy(thumbnails = state.thumbnails - oldPath) }
+            }
+            if (updatedAvatar != null && avatarUri != null) {
+                _uiState.update { state -> state.copy(thumbnails = state.thumbnails - updatedAvatar) }
+                loadThumbnailsAsync(listOf(updatedAvatar))
+            }
+            _uiState.update { it.copy(selectedNodeId = finalNode.id) }
+            _events.tryEmit(UiEvent.ShowMessage("Saved ${finalNode.fullName}."))
+        }
+    }
+
+    fun deletePersonNode(personId: String) {
+        viewModelScope.launch {
+            val oldAvatar = _uiState.value.allNodes.firstOrNull { it.id == personId }?.avatarPath
+            repository.deletePersonNode(personId)
+            _uiState.update { state ->
+                state.copy(
+                    selectedNodeId = if (state.selectedNodeId == personId) null else state.selectedNodeId,
+                    thumbnails = if (oldAvatar != null) state.thumbnails - oldAvatar else state.thumbnails
+                )
+            }
+            _events.tryEmit(UiEvent.ShowMessage("Person deleted."))
+        }
+    }
+
+    fun setAsMyRootNode(personId: String) {
+        val profileId = _uiState.value.activeProfileId ?: return
+        viewModelScope.launch {
+            repository.setProfileRootPerson(profileId, personId)
+            _events.tryEmit(UiEvent.ShowMessage("Perspective updated."))
+        }
+    }
+
+    suspend fun addRelationEdge(edge: RelationEdge): ValidationResult {
+        val result = repository.addRelationEdge(edge)
+        if (result is ValidationResult.Valid) {
+            _events.tryEmit(UiEvent.ShowMessage("Relation added."))
+        }
+        return result
+    }
+
+    suspend fun addPersonAndLink(
+        newPerson: PersonNode,
+        anchorPersonId: String,
+        relationType: RelationType,
+        anchorIsSource: Boolean,
+        customForwardLabel: String,
+        customInverseLabel: String,
+        contextNote: String
+    ): ValidationResult {
+        val result = repository.addPersonAndLink(
+            newPerson = newPerson,
+            anchorPersonId = anchorPersonId,
+            relationType = relationType,
+            anchorIsSource = anchorIsSource,
+            customForwardLabel = customForwardLabel,
+            customInverseLabel = customInverseLabel,
+            contextNote = contextNote
+        )
+        if (result is ValidationResult.Valid) {
+            _events.tryEmit(UiEvent.ShowMessage("Added ${newPerson.fullName} and linked."))
+        }
+        return result
+    }
+
+    fun deleteRelationEdge(edgeId: String) {
+        viewModelScope.launch {
+            repository.deleteRelationEdge(edgeId)
+            _events.tryEmit(UiEvent.ShowMessage("Relation removed."))
+        }
+    }
+
+    fun mergeNodes(keepId: String, absorbId: String) {
+        val workspaceId = _uiState.value.activeProfile?.workspaceId ?: return
+        viewModelScope.launch {
+            val plan = repository.mergeNodes(workspaceId, keepId, absorbId)
+            if (plan != null) {
+                _uiState.update { state ->
+                    state.copy(
+                        selectedNodeId = keepId,
+                        lastNodeMergeSummary = plan
+                    )
+                }
+                _events.tryEmit(
+                    UiEvent.ShowMessage("Merged into ${plan.mergedNode.fullName}.")
+                )
+            }
+        }
+    }
+
+    fun clearNodeMergeSummary() {
+        _uiState.update { it.copy(lastNodeMergeSummary = null) }
+    }
+
+    fun updateExportConfig(config: ExportConfig) {
+        _uiState.update { it.copy(exportConfig = config) }
+    }
+
+    fun suggestedExportFileName(): String {
+        val state = _uiState.value
+        val base = if (state.exportConfig.branchRootId != null) {
+            val nodeName = state.allNodes.firstOrNull { it.id == state.exportConfig.branchRootId }?.fullName ?: "branch"
+            "${nodeName}-branch"
+        } else {
+            state.activeWorkspace?.name ?: "relgraph-workspace"
+        }
+        return MergeAndTransferEngine.sanitizeExportFileName(base)
+    }
+
+    fun exportToUri(uri: Uri) {
+        val state = _uiState.value
+        val profile = state.activeProfile ?: return
+        val workspaceName = state.activeWorkspace?.name ?: "RelGraph Workspace"
+        val cfg = state.exportConfig
+        if (cfg.encrypt && cfg.password.isBlank()) {
+            _events.tryEmit(UiEvent.ShowMessage("Please enter a password before encrypting."))
+            return
+        }
+        viewModelScope.launch {
+            val result = repository.exportWorkspaceToUri(
+                uri = uri,
+                workspaceId = profile.workspaceId,
+                workspaceName = workspaceName,
+                rootPersonId = profile.rootPersonId,
+                branchRootId = cfg.branchRootId,
+                branchMaxDepth = if (cfg.branchRootId != null) cfg.branchMaxDepth else null,
+                password = if (cfg.encrypt) cfg.password else null
+            )
+            result.onSuccess { payload ->
+                _events.tryEmit(
+                    UiEvent.ShowMessage("Exported ${payload.nodes.size} people and ${payload.edges.size} relations.")
+                )
+            }.onFailure { err ->
+                _events.tryEmit(
+                    UiEvent.ShowMessage("Export failed: ${err.message ?: "unknown error"}")
+                )
+            }
+        }
+    }
+
+    fun handleImportFilePicked(uri: Uri) {
+        val workspaceId = _uiState.value.activeProfile?.workspaceId ?: return
+        _uiState.update {
+            it.copy(
+                importState = ImportUiState(isBusy = true)
+            )
+        }
+        viewModelScope.launch {
+            val envResult = repository.readImportEnvelope(uri)
+            envResult.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        importState = ImportUiState(
+                            errorMessage = err.message ?: "Unable to read selected file."
+                        )
+                    )
+                }
+            }.onSuccess { envelope ->
+                if (envelope.encrypted) {
+                    _uiState.update {
+                        it.copy(
+                            importState = ImportUiState(
+                                envelope = envelope,
+                                awaitingPassword = true
+                            )
+                        )
+                    }
+                } else {
+                    buildPreviewForEnvelope(workspaceId, envelope, password = null)
+                }
+            }
+        }
+    }
+
+    fun submitImportPassword(password: String) {
+        val workspaceId = _uiState.value.activeProfile?.workspaceId ?: return
+        val envelope = _uiState.value.importState.envelope ?: return
+        if (password.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    importState = it.importState.copy(passwordError = "Password cannot be empty.")
+                )
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(importState = it.importState.copy(isBusy = true, passwordError = null))
+        }
+        viewModelScope.launch {
+            buildPreviewForEnvelope(workspaceId, envelope, password)
+        }
+    }
+
+    private suspend fun buildPreviewForEnvelope(
+        workspaceId: String,
+        envelope: TransferEnvelope,
+        password: String?
+    ) {
+        val previewResult = repository.buildImportPreview(workspaceId, envelope, password)
+        previewResult.onFailure { err ->
+            if (envelope.encrypted) {
+                _uiState.update {
+                    it.copy(
+                        importState = ImportUiState(
+                            envelope = envelope,
+                            awaitingPassword = true,
+                            passwordError = err.message ?: "Decryption failed."
+                        )
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        importState = ImportUiState(
+                            errorMessage = err.message ?: "Failed to parse import file."
+                        )
+                    )
+                }
+            }
+        }.onSuccess { preview ->
+            val defaultResolutions = preview.conflicts.associate {
+                it.incomingNode.id to ConflictResolution.MERGE_EXISTING
+            }
+            _uiState.update {
+                it.copy(
+                    importState = ImportUiState(
+                        envelope = envelope,
+                        previewPlan = preview,
+                        resolutions = defaultResolutions
+                    )
+                )
+            }
+        }
+    }
+
+    fun setConflictResolution(incomingNodeId: String, resolution: ConflictResolution) {
+        _uiState.update { state ->
+            state.copy(
+                importState = state.importState.copy(
+                    resolutions = state.importState.resolutions + (incomingNodeId to resolution)
+                )
+            )
+        }
+    }
+
+    fun commitPendingImport() {
+        val state = _uiState.value
+        val workspaceId = state.activeProfile?.workspaceId ?: return
+        val preview = state.importState.previewPlan ?: return
+        _uiState.update {
+            it.copy(importState = it.importState.copy(isBusy = true))
+        }
+        viewModelScope.launch {
+            val summary = repository.commitImport(workspaceId, preview, state.importState.resolutions)
+            _uiState.update {
+                it.copy(
+                    importState = ImportUiState(lastSummary = summary),
+                    fitAllRequestToken = it.fitAllRequestToken + 1
+                )
+            }
+        }
+    }
+
+    fun dismissImportState() {
+        _uiState.update { it.copy(importState = ImportUiState()) }
+    }
+
+    // Settings
+    fun togglePrivacyFlagSecure(enabled: Boolean) {
+        val profileId = _uiState.value.activeProfileId ?: return
+        viewModelScope.launch {
+            repository.updateProfilePrivacyFlagSecure(profileId, enabled)
+            _events.tryEmit(
+                UiEvent.ShowMessage(if (enabled) "Screen privacy enabled." else "Screen privacy disabled.")
+            )
+        }
+    }
+
+    fun updateProfilePin(newPin: String?, biometricEnabled: Boolean) {
+        val profileId = _uiState.value.activeProfileId ?: return
+        viewModelScope.launch {
+            repository.updateProfilePin(profileId, newPin, biometricEnabled)
+            _events.tryEmit(
+                UiEvent.ShowMessage(if (newPin.isNullOrBlank()) "PIN lock removed." else "PIN lock updated.")
+            )
+        }
+    }
+
+    fun toggleBiometric(enabled: Boolean) {
+        val profileId = _uiState.value.activeProfileId ?: return
+        viewModelScope.launch {
+            repository.updateProfileBiometric(profileId, enabled)
+        }
+    }
+
+    fun addCircleTag(tag: String) {
+        val clean = tag.trim()
+        if (clean.isEmpty()) return
+        val updated = (_uiState.value.availableCircleTags + clean).distinctBy { it.lowercase() }
+        repository.saveCustomCircleTags(updated)
+        _uiState.update { it.copy(availableCircleTags = updated) }
+    }
+
+    fun removeCircleTag(tag: String) {
+        val updated = _uiState.value.availableCircleTags.filterNot { it.equals(tag, ignoreCase = true) }
+        val finalTags = if (updated.isEmpty()) DEFAULT_CIRCLE_TAGS else updated
+        repository.saveCustomCircleTags(finalTags)
+        _uiState.update { it.copy(availableCircleTags = finalTags) }
+    }
+
+    fun isAvatarAvailable(path: String?): Boolean {
+        return !path.isNullOrBlank() && _uiState.value.thumbnails.containsKey(path)
+    }
+
+    fun clearAllEventsHelper(message: String) {
+        _events.tryEmit(UiEvent.ShowMessage(message))
+    }
+}
+
+class RelGraphViewModelFactory(
+    private val repository: RelGraphRepository
+) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+        if (modelClass.isAssignableFrom(RelGraphViewModel::class.java)) {
+            return RelGraphViewModel(repository) as T
+        }
+        throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+    }
+}
