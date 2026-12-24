@@ -77,6 +77,7 @@ import com.relgraph.app.domain.model.RelationEdge
 import com.relgraph.app.ui.components.AvatarCircle
 import com.relgraph.app.ui.components.CircleTagSelector
 import com.relgraph.app.ui.components.deterministicNodeColor
+import com.relgraph.app.ui.state.FamilyQuickAction
 import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -97,6 +98,7 @@ fun PersonDetailSheet(
     onFindPathFromHere: () -> Unit,
     onSetAsMe: () -> Unit,
     onMergeClick: () -> Unit,
+    onFamilyQuickAction: (FamilyQuickAction) -> Unit = {},
     onExportBranchClick: () -> Unit,
     onDeletePerson: () -> Unit,
     onSelectOtherNode: (String) -> Unit
@@ -347,10 +349,19 @@ fun PersonDetailSheet(
                         Text("Set as Me")
                     }
                 }
+                OutlinedButton(onClick = { onFamilyQuickAction(FamilyQuickAction.ADD_PARENTS) }) {
+                    Text("Add Parents")
+                }
+                OutlinedButton(onClick = { onFamilyQuickAction(FamilyQuickAction.ADD_SPOUSE_AND_KIDS) }) {
+                    Text("Add Spouse & Kids")
+                }
+                OutlinedButton(onClick = { onFamilyQuickAction(FamilyQuickAction.ADD_SIBLING) }) {
+                    Text("Add Sibling to Family")
+                }
                 OutlinedButton(onClick = onMergeClick) {
                     Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Merge")
+                    Text("Merge into another person...")
                 }
                 OutlinedButton(onClick = onExportBranchClick) {
                     Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))

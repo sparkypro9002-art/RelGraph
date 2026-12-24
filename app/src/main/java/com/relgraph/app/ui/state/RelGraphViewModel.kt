@@ -6,11 +6,22 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.relgraph.app.data.repository.RelGraphRepository
+import com.relgraph.app.domain.family.ChildDraft
+import com.relgraph.app.domain.family.FamilyDraft
+import com.relgraph.app.domain.family.FamilyPlanPreview
+import com.relgraph.app.domain.family.MemberDraft
+import com.relgraph.app.domain.family.ParentLinkMode
+import com.relgraph.app.domain.family.ParentRelationType
 import com.relgraph.app.domain.graph.GraphLayoutEngine
 import com.relgraph.app.domain.graph.GraphLayoutResult
 import com.relgraph.app.domain.graph.PathAndKinshipEngine
 import com.relgraph.app.domain.graph.PathResult
 import com.relgraph.app.domain.graph.ValidationResult
+import com.relgraph.app.domain.inference.PredictedRelation
+import com.relgraph.app.domain.inference.PredictionConfidence
+import com.relgraph.app.domain.inference.RelationInferenceEngine
+import com.relgraph.app.domain.inference.SemanticRole
+import com.relgraph.app.domain.model.CreationBatch
 import com.relgraph.app.domain.model.DEFAULT_CIRCLE_TAGS
 import com.relgraph.app.domain.model.GraphFilter
 import com.relgraph.app.domain.model.LayoutMode
@@ -19,6 +30,7 @@ import com.relgraph.app.domain.model.RelationEdge
 import com.relgraph.app.domain.model.RelationType
 import com.relgraph.app.domain.model.UserProfile
 import com.relgraph.app.domain.model.Workspace
+import com.relgraph.app.domain.search.RelationTypeItem
 import com.relgraph.app.domain.security.PinSecurity
 import com.relgraph.app.domain.transfer.ConflictResolution
 import com.relgraph.app.domain.transfer.ImportCommitSummary
@@ -98,7 +110,16 @@ data class RelGraphUiState(
     val importState: ImportUiState = ImportUiState(),
     val isLaunchingExternalPicker: Boolean = false,
     val sharedWorkspaceCandidateNodes: Map<String, List<PersonNode>> = emptyMap(),
-    val lastNodeMergeSummary: NodeMergePlan? = null
+    val lastNodeMergeSummary: NodeMergePlan? = null,
+    val allRelationTypes: List<RelationTypeItem> = emptyList(),
+    val recentRelationIds: List<String> = emptyList(),
+    val dismissedPredictionKeys: Set<String> = emptySet(),
+    val predictedRelations: List<PredictedRelation> = emptyList(),
+    val showGhostPredictions: Boolean = false,
+    val autoAcceptHighInferred: Boolean = false,
+    val showPredictionsSheet: Boolean = false,
+    val creationBatches: List<CreationBatch> = emptyList(),
+    val familyWizardSeedDraft: FamilyDraft? = null
 ) {
     val activeProfile: UserProfile?
         get() = profiles.firstOrNull { it.id == activeProfileId }
@@ -121,8 +142,16 @@ data class RelGraphUiState(
 
 sealed class UiEvent {
     data class ShowMessage(val message: String) : UiEvent()
+    data class ShowUndoBatch(val message: String, val batchId: String) : UiEvent()
+    data class ShowSuggestionsPrompt(val count: Int) : UiEvent()
     data class NavigateToGraph(val fitAll: Boolean = false) : UiEvent()
     data object NavigateToProfiles : UiEvent()
+}
+
+enum class FamilyQuickAction {
+    ADD_PARENTS,
+    ADD_SPOUSE_AND_KIDS,
+    ADD_SIBLING
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -132,7 +161,8 @@ class RelGraphViewModel(
 
     private val _uiState = MutableStateFlow(
         RelGraphUiState(
-            availableCircleTags = repository.getCustomCircleTags()
+            availableCircleTags = repository.getCustomCircleTags(),
+            allRelationTypes = repository.getAllRelationTypes()
         )
     )
     val uiState: StateFlow<RelGraphUiState> = _uiState.asStateFlow()
@@ -141,13 +171,18 @@ class RelGraphViewModel(
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private val activeWorkspaceIdFlow = MutableStateFlow<String?>(null)
+    private val activeProfileIdFlow = MutableStateFlow<String?>(null)
     private var lockoutTimerJob: Job? = null
     private var layoutJob: Job? = null
+    private var inferenceJob: Job? = null
     private var isLaunchingPickerFlag = false
+    private var promptOnNextPredictionPass = false
+    private var knownHighKeysBeforeAction: Set<String> = emptySet()
 
     init {
         observeGlobalData()
         observeWorkspaceGraph()
+        observeProfileScopedData()
     }
 
     private fun observeGlobalData() {
@@ -165,6 +200,8 @@ class RelGraphViewModel(
 
                 val nextActiveId = validActive?.id
                 activeWorkspaceIdFlow.value = validActive?.workspaceId
+                activeProfileIdFlow.value = nextActiveId
+                val profileChanged = nextActiveId != _uiState.value.activeProfileId
 
                 _uiState.update { state ->
                     state.copy(
@@ -173,6 +210,18 @@ class RelGraphViewModel(
                         profiles = profiles,
                         workspaceNodeCounts = counts,
                         activeProfileId = nextActiveId,
+                        recentRelationIds = if (nextActiveId != null && (profileChanged || state.recentRelationIds.isEmpty())) {
+                            repository.getRecentRelationIds(nextActiveId)
+                        } else if (nextActiveId == null) {
+                            emptyList()
+                        } else {
+                            state.recentRelationIds
+                        },
+                        autoAcceptHighInferred = if (nextActiveId != null) {
+                            repository.getAutoAcceptHighInferred(nextActiveId)
+                        } else {
+                            false
+                        },
                         isProfileLocked = when {
                             validActive == null -> false
                             shouldLockOnColdStart -> true
@@ -223,11 +272,78 @@ class RelGraphViewModel(
                         )
                     }
                     recomputeFilteredGraphAndLayout()
+                    recomputePredictionsAsync()
                     val avatarPaths = nodes.mapNotNull { it.avatarPath }.distinct()
                     if (avatarPaths.isNotEmpty()) {
                         loadThumbnailsAsync(avatarPaths)
                     }
                 }
+        }
+    }
+
+    private fun observeProfileScopedData() {
+        viewModelScope.launch {
+            activeProfileIdFlow
+                .flatMapLatest { profileId ->
+                    if (profileId == null) {
+                        flowOf(emptySet<String>() to emptyList<CreationBatch>())
+                    } else {
+                        combine(
+                            repository.observeDismissedPredictionKeys(profileId),
+                            repository.observeCreationBatches(profileId)
+                        ) { keys, batches -> keys to batches }
+                    }
+                }
+                .collect { (dismissedKeys, batches) ->
+                    _uiState.update { state ->
+                        state.copy(
+                            dismissedPredictionKeys = dismissedKeys,
+                            creationBatches = batches
+                        )
+                    }
+                    recomputePredictionsAsync()
+                }
+        }
+    }
+
+    private fun recomputePredictionsAsync() {
+        inferenceJob?.cancel()
+        val snapshot = _uiState.value
+        val profile = snapshot.activeProfile ?: run {
+            _uiState.update { it.copy(predictedRelations = emptyList()) }
+            return
+        }
+        val nodes = snapshot.allNodes
+        val edges = snapshot.allEdges
+        val dismissed = snapshot.dismissedPredictionKeys
+        val autoAccept = snapshot.autoAcceptHighInferred
+        val shouldPrompt = promptOnNextPredictionPass
+        val priorHighKeys = knownHighKeysBeforeAction
+
+        inferenceJob = viewModelScope.launch(Dispatchers.Default) {
+            val preds = RelationInferenceEngine.computePredictions(
+                nodes = nodes,
+                edges = edges,
+                dismissedCanonicalKeys = dismissed
+            )
+            if (autoAccept) {
+                val highPreds = preds.filter { it.confidence == PredictionConfidence.HIGH }
+                if (highPreds.isNotEmpty()) {
+                    val inserted = repository.acceptPredictions(profile.workspaceId, highPreds)
+                    if (inserted > 0) {
+                        _events.tryEmit(UiEvent.ShowMessage("Auto-accepted $inserted high-confidence relation(s)."))
+                        return@launch // DB update re-triggers observer cleanly
+                    }
+                }
+            }
+            _uiState.update { it.copy(predictedRelations = preds) }
+            if (shouldPrompt) {
+                promptOnNextPredictionPass = false
+                val highCount = preds.count { it.confidence == PredictionConfidence.HIGH && it.canonicalKey !in priorHighKeys }
+                if (highCount > 0) {
+                    _events.tryEmit(UiEvent.ShowSuggestionsPrompt(highCount))
+                }
+            }
         }
     }
 
@@ -416,9 +532,12 @@ class RelGraphViewModel(
         repository.setActiveProfileId(profile.id)
         val workspaceChanged = activeWorkspaceIdFlow.value != profile.workspaceId
         activeWorkspaceIdFlow.value = profile.workspaceId
+        activeProfileIdFlow.value = profile.id
         _uiState.update { state ->
             state.copy(
                 activeProfileId = profile.id,
+                recentRelationIds = repository.getRecentRelationIds(profile.id),
+                autoAcceptHighInferred = repository.getAutoAcceptHighInferred(profile.id),
                 pendingUnlockProfileId = null,
                 isProfileLocked = false,
                 pinError = null,
@@ -662,9 +781,15 @@ class RelGraphViewModel(
     }
 
     suspend fun addRelationEdge(edge: RelationEdge): ValidationResult {
+        knownHighKeysBeforeAction = _uiState.value.predictedRelations
+            .filter { it.confidence == PredictionConfidence.HIGH }
+            .mapTo(mutableSetOf()) { it.canonicalKey }
+        promptOnNextPredictionPass = true
         val result = repository.addRelationEdge(edge)
         if (result is ValidationResult.Valid) {
             _events.tryEmit(UiEvent.ShowMessage("Relation added."))
+        } else {
+            promptOnNextPredictionPass = false
         }
         return result
     }
@@ -678,6 +803,10 @@ class RelGraphViewModel(
         customInverseLabel: String,
         contextNote: String
     ): ValidationResult {
+        knownHighKeysBeforeAction = _uiState.value.predictedRelations
+            .filter { it.confidence == PredictionConfidence.HIGH }
+            .mapTo(mutableSetOf()) { it.canonicalKey }
+        promptOnNextPredictionPass = true
         val result = repository.addPersonAndLink(
             newPerson = newPerson,
             anchorPersonId = anchorPersonId,
@@ -689,6 +818,8 @@ class RelGraphViewModel(
         )
         if (result is ValidationResult.Valid) {
             _events.tryEmit(UiEvent.ShowMessage("Added ${newPerson.fullName} and linked."))
+        } else {
+            promptOnNextPredictionPass = false
         }
         return result
     }
@@ -749,6 +880,7 @@ class RelGraphViewModel(
         viewModelScope.launch {
             val result = repository.exportWorkspaceToUri(
                 uri = uri,
+                profileId = profile.id,
                 workspaceId = profile.workspaceId,
                 workspaceName = workspaceName,
                 rootPersonId = profile.rootPersonId,
@@ -881,7 +1013,12 @@ class RelGraphViewModel(
             it.copy(importState = it.importState.copy(isBusy = true))
         }
         viewModelScope.launch {
-            val summary = repository.commitImport(workspaceId, preview, state.importState.resolutions)
+            val summary = repository.commitImport(
+                profileId = state.activeProfile?.id,
+                workspaceId = workspaceId,
+                preview = preview,
+                resolutions = state.importState.resolutions
+            )
             _uiState.update {
                 it.copy(
                     importState = ImportUiState(lastSummary = summary),
@@ -944,6 +1081,187 @@ class RelGraphViewModel(
 
     fun clearAllEventsHelper(message: String) {
         _events.tryEmit(UiEvent.ShowMessage(message))
+    }
+
+    // --- Relation Types Catalog & Recents ---
+    fun recordRecentRelation(relationTypeId: String) {
+        val profileId = _uiState.value.activeProfileId ?: return
+        val updated = repository.recordRecentRelationId(profileId, relationTypeId)
+        _uiState.update { it.copy(recentRelationIds = updated) }
+    }
+
+    fun saveCustomRelationType(
+        forwardLabel: String,
+        inverseLabel: String,
+        category: String,
+        isSymmetric: Boolean
+    ): RelationTypeItem {
+        val fwd = forwardLabel.trim()
+        val inv = if (isSymmetric) fwd else inverseLabel.trim().ifBlank { fwd }
+        val item = RelationTypeItem(
+            id = "custom_${java.util.UUID.randomUUID()}",
+            forwardLabel = fwd,
+            inverseLabel = inv,
+            category = category.trim().ifBlank { "Custom" },
+            isSymmetric = isSymmetric,
+            baseType = RelationType.CUSTOM,
+            isBuiltIn = false
+        )
+        val allTypes = repository.saveCustomRelationType(item)
+        _uiState.update { it.copy(allRelationTypes = allTypes) }
+        recordRecentRelation(item.id)
+        return item
+    }
+
+    fun deleteCustomRelationType(id: String) {
+        val allTypes = repository.deleteCustomRelationType(id)
+        _uiState.update { it.copy(allRelationTypes = allTypes) }
+    }
+
+    // --- Predictions & Ghost Edges ---
+    fun toggleShowGhostPredictions(enabled: Boolean) {
+        _uiState.update { it.copy(showGhostPredictions = enabled) }
+    }
+
+    fun toggleAutoAcceptHighInferred(enabled: Boolean) {
+        val profileId = _uiState.value.activeProfileId ?: return
+        repository.setAutoAcceptHighInferred(profileId, enabled)
+        _uiState.update { it.copy(autoAcceptHighInferred = enabled) }
+        if (enabled) {
+            recomputePredictionsAsync()
+        }
+    }
+
+    fun openPredictionsSheet() {
+        _uiState.update { it.copy(showPredictionsSheet = true) }
+    }
+
+    fun dismissPredictionsSheet() {
+        _uiState.update { it.copy(showPredictionsSheet = false) }
+    }
+
+    fun acceptPrediction(prediction: PredictedRelation, overrideEdge: RelationEdge? = null) {
+        val workspaceId = _uiState.value.activeProfile?.workspaceId ?: return
+        viewModelScope.launch {
+            val overrides = if (overrideEdge != null) mapOf(prediction.canonicalKey to overrideEdge) else emptyMap()
+            val added = repository.acceptPredictions(workspaceId, listOf(prediction), overrides)
+            if (added > 0) {
+                _events.tryEmit(UiEvent.ShowMessage("Accepted predicted relation."))
+            } else {
+                _events.tryEmit(UiEvent.ShowMessage("Relation already exists or would create a cycle."))
+            }
+        }
+    }
+
+    fun acceptAllHighPredictions() {
+        val workspaceId = _uiState.value.activeProfile?.workspaceId ?: return
+        val highs = _uiState.value.predictedRelations.filter { it.confidence == PredictionConfidence.HIGH }
+        if (highs.isEmpty()) return
+        viewModelScope.launch {
+            val added = repository.acceptPredictions(workspaceId, highs)
+            _events.tryEmit(UiEvent.ShowMessage("Accepted $added high-confidence relation(s)."))
+        }
+    }
+
+    fun dismissPrediction(prediction: PredictedRelation) {
+        val profileId = _uiState.value.activeProfileId ?: return
+        viewModelScope.launch {
+            repository.dismissPrediction(profileId, prediction.canonicalKey)
+            _events.tryEmit(UiEvent.ShowMessage("Prediction dismissed."))
+        }
+    }
+
+    // --- Family Builder Batches & Undo ---
+    fun commitFamilyBatch(preview: FamilyPlanPreview) {
+        val profile = _uiState.value.activeProfile ?: return
+        knownHighKeysBeforeAction = _uiState.value.predictedRelations
+            .filter { it.confidence == PredictionConfidence.HIGH }
+            .mapTo(mutableSetOf()) { it.canonicalKey }
+        promptOnNextPredictionPass = true
+        viewModelScope.launch {
+            val batch = repository.commitFamilyBatch(profile.id, profile.workspaceId, preview)
+            _events.tryEmit(
+                UiEvent.ShowUndoBatch(
+                    message = "Saved ${batch.label} (${batch.createdNodeIds.size} people, ${batch.createdEdgeIds.size} links)",
+                    batchId = batch.batchId
+                )
+            )
+            _events.tryEmit(UiEvent.NavigateToGraph(fitAll = true))
+        }
+    }
+
+    fun undoBatch(batchId: String) {
+        viewModelScope.launch {
+            val removed = repository.undoBatch(batchId)
+            if (removed != null) {
+                _events.tryEmit(
+                    UiEvent.ShowMessage("Undid batch (removed ${removed.first} people, ${removed.second} links).")
+                )
+            }
+        }
+    }
+
+    fun prepareFamilyQuickAction(anchor: PersonNode, action: FamilyQuickAction) {
+        val state = _uiState.value
+        val nodeMap = state.allNodes.associateBy { it.id }
+
+        // Gather known parents, spouses, siblings of anchor using semantic normalization
+        val knownParentIds = mutableSetOf<String>()
+        val knownSpouseIds = mutableSetOf<String>()
+        val knownSiblingIds = mutableSetOf<String>()
+        for (edge in state.allEdges) {
+            val norm = RelationInferenceEngine.normalizeEdge(edge) ?: continue
+            when (norm.role) {
+                SemanticRole.PARENT -> if (norm.toId == anchor.id) knownParentIds.add(norm.fromId)
+                SemanticRole.SPOUSE, SemanticRole.PARTNER -> {
+                    if (norm.fromId == anchor.id) knownSpouseIds.add(norm.toId)
+                    else if (norm.toId == anchor.id) knownSpouseIds.add(norm.fromId)
+                }
+                SemanticRole.FULL_SIBLING -> {
+                    if (norm.fromId == anchor.id) knownSiblingIds.add(norm.toId)
+                    else if (norm.toId == anchor.id) knownSiblingIds.add(norm.fromId)
+                }
+                else -> Unit
+            }
+        }
+
+        val draft = when (action) {
+            FamilyQuickAction.ADD_PARENTS -> FamilyDraft(
+                parents = knownParentIds.mapNotNull { id ->
+                    nodeMap[id]?.let { MemberDraft(it.id, it.fullName, it.gender) }
+                }.ifEmpty { listOf(MemberDraft(), MemberDraft()) },
+                parentRelation = ParentRelationType.SPOUSE,
+                children = listOf(ChildDraft(anchor.id, anchor.fullName, anchor.gender, ParentLinkMode.BOTH))
+            )
+
+            FamilyQuickAction.ADD_SPOUSE_AND_KIDS -> {
+                val spouseMember = knownSpouseIds.firstOrNull()?.let { id ->
+                    nodeMap[id]?.let { MemberDraft(it.id, it.fullName, it.gender) }
+                } ?: MemberDraft()
+                FamilyDraft(
+                    parents = listOf(MemberDraft(anchor.id, anchor.fullName, anchor.gender), spouseMember),
+                    parentRelation = ParentRelationType.SPOUSE,
+                    children = listOf(ChildDraft())
+                )
+            }
+
+            FamilyQuickAction.ADD_SIBLING -> FamilyDraft(
+                parents = knownParentIds.mapNotNull { id ->
+                    nodeMap[id]?.let { MemberDraft(it.id, it.fullName, it.gender) }
+                },
+                parentRelation = ParentRelationType.SPOUSE,
+                children = listOf(
+                    ChildDraft(anchor.id, anchor.fullName, anchor.gender, ParentLinkMode.BOTH)
+                ) + knownSiblingIds.mapNotNull { id ->
+                    nodeMap[id]?.let { ChildDraft(it.id, it.fullName, it.gender, ParentLinkMode.BOTH) }
+                } + listOf(ChildDraft())
+            )
+        }
+        _uiState.update { it.copy(familyWizardSeedDraft = draft) }
+    }
+
+    fun clearFamilyWizardSeedDraft() {
+        _uiState.update { it.copy(familyWizardSeedDraft = null) }
     }
 }
 

@@ -1,5 +1,7 @@
 package com.relgraph.app.domain.graph
 
+import com.relgraph.app.domain.inference.RelationInferenceEngine
+import com.relgraph.app.domain.inference.SemanticRole
 import com.relgraph.app.domain.model.LayoutMode
 import com.relgraph.app.domain.model.PersonNode
 import com.relgraph.app.domain.model.RelationEdge
@@ -84,8 +86,15 @@ object GraphLayoutEngine {
         edges: List<RelationEdge>
     ): Map<String, GraphPoint> {
         val nodeMap = nodes.associateBy { it.id }
-        val parentEdges = edges.filter { it.type == RelationType.PARENT_OF }
-        val spouseEdges = edges.filter { it.type == RelationType.SPOUSE_OF }
+        val normalizedParentEdges = edges.mapNotNull { edge ->
+            val pair = RelationInferenceEngine.asParentChildPair(edge) ?: return@mapNotNull null
+            edge.copy(sourceId = pair.first, targetId = pair.second, type = RelationType.PARENT_OF)
+        }
+        val parentEdges = normalizedParentEdges
+        val spouseEdges = edges.filter { edge ->
+            val role = RelationInferenceEngine.normalizeEdge(edge)?.role
+            role == SemanticRole.SPOUSE || role == SemanticRole.PARTNER
+        }
 
         // 1. Cycle-guarded topological longest-path generational layer from PARENT_OF only
         val layers = assignGenerationalLayers(nodes, parentEdges)

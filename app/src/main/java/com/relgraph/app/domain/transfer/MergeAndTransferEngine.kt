@@ -3,6 +3,8 @@ package com.relgraph.app.domain.transfer
 import com.relgraph.app.domain.graph.PathAndKinshipEngine
 import com.relgraph.app.domain.graph.RelationValidator
 import com.relgraph.app.domain.graph.ValidationResult
+import com.relgraph.app.domain.model.CreationBatch
+import com.relgraph.app.domain.model.DismissedPrediction
 import com.relgraph.app.domain.model.Gender
 import com.relgraph.app.domain.model.PersonNode
 import com.relgraph.app.domain.model.RelationEdge
@@ -136,6 +138,8 @@ object MergeAndTransferEngine {
         rootPersonId: String? = null,
         branchRootId: String? = null,
         branchMaxDepth: Int? = null,
+        dismissedPredictions: List<DismissedPrediction> = emptyList(),
+        creationBatches: List<CreationBatch> = emptyList(),
         exportedAt: Long = System.currentTimeMillis()
     ): WorkspaceTransferPayload {
         val subset = if (branchRootId != null && branchMaxDepth != null) {
@@ -167,6 +171,7 @@ object MergeAndTransferEngine {
                 notes = node.notes,
                 circleTags = node.circleTags,
                 isPlaceholder = node.isPlaceholder,
+                batchId = node.batchId,
                 createdAt = node.createdAt,
                 updatedAt = node.updatedAt
             )
@@ -180,9 +185,12 @@ object MergeAndTransferEngine {
                 customForwardLabel = edge.customForwardLabel,
                 customInverseLabel = edge.customInverseLabel,
                 contextNote = edge.contextNote,
+                origin = edge.origin,
+                batchId = edge.batchId,
                 createdAt = edge.createdAt
             )
         }
+        val isFullExport = branchRootId == null
         val effectiveRoot = branchRootId ?: rootPersonId
         return WorkspaceTransferPayload(
             schemaVersion = RELGRAPH_SCHEMA_VERSION,
@@ -190,7 +198,28 @@ object MergeAndTransferEngine {
             exportedAt = exportedAt,
             rootPersonId = effectiveRoot?.takeIf { id -> nodeDtos.any { it.id == id } },
             nodes = nodeDtos,
-            edges = edgeDtos
+            edges = edgeDtos,
+            dismissedPredictions = if (isFullExport) {
+                dismissedPredictions.map {
+                    DismissedPredictionDto(it.profileId, it.canonicalKey, it.createdAt)
+                }
+            } else {
+                emptyList()
+            },
+            creationBatches = if (isFullExport) {
+                creationBatches.map {
+                    CreationBatchDto(
+                        batchId = it.batchId,
+                        profileId = it.profileId,
+                        label = it.label,
+                        createdNodeIds = it.createdNodeIds,
+                        createdEdgeIds = it.createdEdgeIds,
+                        createdAt = it.createdAt
+                    )
+                }
+            } else {
+                emptyList()
+            }
         )
     }
 
@@ -237,7 +266,7 @@ object MergeAndTransferEngine {
                 return Result.failure(InvalidTransferFileException("The selected file is blank."))
             }
             val envelope = TransferJson.json.decodeFromString(TransferEnvelope.serializer(), text)
-            if (envelope.schemaVersion != RELGRAPH_SCHEMA_VERSION) {
+            if (envelope.schemaVersion !in 1..RELGRAPH_SCHEMA_VERSION) {
                 return Result.failure(
                     InvalidTransferFileException("Unsupported file schema version: ${envelope.schemaVersion}.")
                 )
@@ -272,7 +301,7 @@ object MergeAndTransferEngine {
         envelope: TransferEnvelope,
         password: String? = null
     ): Result<WorkspaceTransferPayload> {
-        if (envelope.schemaVersion != RELGRAPH_SCHEMA_VERSION) {
+        if (envelope.schemaVersion !in 1..RELGRAPH_SCHEMA_VERSION) {
             return Result.failure(
                 InvalidTransferFileException("Unsupported schema version: ${envelope.schemaVersion}.")
             )
@@ -280,7 +309,7 @@ object MergeAndTransferEngine {
         if (!envelope.encrypted) {
             val payload = envelope.payload
                 ?: return Result.failure(InvalidTransferFileException("Unencrypted file has no payload."))
-            if (payload.schemaVersion != RELGRAPH_SCHEMA_VERSION) {
+            if (payload.schemaVersion !in 1..RELGRAPH_SCHEMA_VERSION) {
                 return Result.failure(
                     InvalidTransferFileException("Unsupported payload schema version: ${payload.schemaVersion}.")
                 )
@@ -305,7 +334,7 @@ object MergeAndTransferEngine {
                 WorkspaceTransferPayload.serializer(),
                 decrypted.toString(Charsets.UTF_8)
             )
-            if (payload.schemaVersion != RELGRAPH_SCHEMA_VERSION) {
+            if (payload.schemaVersion !in 1..RELGRAPH_SCHEMA_VERSION) {
                 return Result.failure(
                     InvalidTransferFileException("Unsupported payload schema version: ${payload.schemaVersion}.")
                 )
@@ -510,6 +539,12 @@ object MergeAndTransferEngine {
                 customForwardLabel = edgeDto.customForwardLabel,
                 customInverseLabel = edgeDto.customInverseLabel,
                 contextNote = edgeDto.contextNote,
+                origin = if (edgeDto.origin == RelationEdge.ORIGIN_INFERRED_ACCEPTED) {
+                    RelationEdge.ORIGIN_INFERRED_ACCEPTED
+                } else {
+                    RelationEdge.ORIGIN_MANUAL
+                },
+                batchId = edgeDto.batchId,
                 createdAt = if (edgeDto.createdAt > 0L) edgeDto.createdAt else nowMs
             )
 
@@ -667,6 +702,7 @@ object MergeAndTransferEngine {
         avatarPath = null, // Never import raw device-local avatar paths
         circleTags = circleTags.map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { it.lowercase() },
         isPlaceholder = isPlaceholder,
+        batchId = batchId,
         createdAt = if (createdAt > 0L) createdAt else nowMs,
         updatedAt = if (updatedAt > 0L) updatedAt else nowMs
     )

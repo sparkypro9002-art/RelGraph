@@ -3,7 +3,9 @@ package com.relgraph.app.ui.navigation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -17,6 +19,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.relgraph.app.ui.screens.AddFamilyScreen
 import com.relgraph.app.ui.screens.GraphExplorerScreen
 import com.relgraph.app.ui.screens.JoinMergeScreen
 import com.relgraph.app.ui.screens.PathFinderScreen
@@ -28,6 +31,7 @@ import com.relgraph.app.ui.state.UiEvent
 private object Routes {
     const val PROFILES = "profiles"
     const val GRAPH = "graph"
+    const val ADD_FAMILY = "add_family"
     const val PATH_FINDER = "path_finder?fromId={fromId}"
     const val JOIN_MERGE = "join_merge?tab={tab}&seedId={seedId}"
     const val SETTINGS = "settings"
@@ -52,6 +56,26 @@ fun RelGraphNavHost(
         viewModel.events.collect { event ->
             when (event) {
                 is UiEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is UiEvent.ShowUndoBatch -> {
+                    val res = snackbarHostState.showSnackbar(
+                        message = event.message,
+                        actionLabel = "Undo",
+                        duration = SnackbarDuration.Long
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        viewModel.undoBatch(event.batchId)
+                    }
+                }
+                is UiEvent.ShowSuggestionsPrompt -> {
+                    val res = snackbarHostState.showSnackbar(
+                        message = "${event.count} predicted link(s) found",
+                        actionLabel = "Review",
+                        duration = SnackbarDuration.Long
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        viewModel.openPredictionsSheet()
+                    }
+                }
                 is UiEvent.NavigateToGraph -> {
                     navController.navigate(Routes.GRAPH) {
                         popUpTo(0) { inclusive = true }
@@ -121,12 +145,23 @@ fun RelGraphNavHost(
                 onOpenPathFinder = { fromId ->
                     navController.navigate(Routes.pathFinder(fromId))
                 },
+                onOpenAddFamily = {
+                    navController.navigate(Routes.ADD_FAMILY)
+                },
                 onOpenJoinMerge = { tab, seedId ->
                     navController.navigate(Routes.joinMerge(tab, seedId))
                 },
                 onOpenSettings = {
                     navController.navigate(Routes.SETTINGS)
                 }
+            )
+        }
+
+        composable(Routes.ADD_FAMILY) {
+            AddFamilyScreen(
+                uiState = uiState,
+                viewModel = viewModel,
+                onBack = { navController.popBackStack() }
             )
         }
 

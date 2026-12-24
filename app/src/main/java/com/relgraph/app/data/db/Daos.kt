@@ -33,6 +33,9 @@ interface UserProfileDao {
     @Query("SELECT * FROM user_profiles WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): UserProfileEntity?
 
+    @Query("SELECT * FROM user_profiles WHERE workspaceId = :workspaceId")
+    suspend fun getByWorkspaceId(workspaceId: String): List<UserProfileEntity>
+
     @Query("SELECT COUNT(*) FROM user_profiles WHERE workspaceId = :workspaceId")
     suspend fun countByWorkspaceId(workspaceId: String): Int
 
@@ -83,6 +86,9 @@ interface PersonNodeDao {
 
     @Query("DELETE FROM person_nodes WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM person_nodes WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
 }
 
 data class WorkspaceNodeCount(
@@ -109,4 +115,52 @@ interface RelationEdgeDao {
 
     @Query("DELETE FROM relation_edges WHERE sourceId = :nodeId OR targetId = :nodeId")
     suspend fun deleteTouchingNode(nodeId: String)
+
+    @Query("DELETE FROM relation_edges WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+}
+
+@Dao
+interface DismissedPredictionDao {
+    @Query("SELECT canonicalKey FROM dismissed_predictions WHERE profileId = :profileId")
+    fun observeKeysByProfile(profileId: String): Flow<List<String>>
+
+    @Query("SELECT * FROM dismissed_predictions WHERE profileId = :profileId")
+    suspend fun getByProfile(profileId: String): List<DismissedPredictionEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: DismissedPredictionEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAll(entities: List<DismissedPredictionEntity>)
+
+    @Query("DELETE FROM dismissed_predictions WHERE profileId = :profileId AND canonicalKey = :canonicalKey")
+    suspend fun deleteKey(profileId: String, canonicalKey: String)
+
+    @Query("DELETE FROM dismissed_predictions WHERE profileId = :profileId")
+    suspend fun clearForProfile(profileId: String)
+}
+
+@Dao
+interface CreationBatchDao {
+    @Query("SELECT * FROM creation_batches WHERE profileId = :profileId ORDER BY createdAt DESC")
+    fun observeByProfile(profileId: String): Flow<List<CreationBatchEntity>>
+
+    @Query("SELECT * FROM creation_batches WHERE profileId = :profileId ORDER BY createdAt DESC")
+    suspend fun getByProfile(profileId: String): List<CreationBatchEntity>
+
+    @Query("SELECT * FROM creation_batches WHERE batchId = :batchId LIMIT 1")
+    suspend fun getById(batchId: String): CreationBatchEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(batch: CreationBatchEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAll(batches: List<CreationBatchEntity>)
+
+    @Query("DELETE FROM creation_batches WHERE batchId = :batchId")
+    suspend fun deleteById(batchId: String)
+
+    @Query("DELETE FROM creation_batches WHERE profileId = :profileId")
+    suspend fun clearForProfile(profileId: String)
 }

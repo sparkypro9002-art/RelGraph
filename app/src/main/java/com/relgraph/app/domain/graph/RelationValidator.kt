@@ -1,5 +1,6 @@
 package com.relgraph.app.domain.graph
 
+import com.relgraph.app.domain.inference.RelationInferenceEngine
 import com.relgraph.app.domain.model.RelationEdge
 import com.relgraph.app.domain.model.RelationType
 
@@ -86,8 +87,10 @@ object RelationValidator {
             }
         }
 
-        if (normalized.type == RelationType.PARENT_OF) {
-            if (isAncestor(existingEdges, possibleAncestorId = normalized.targetId, descendantId = normalized.sourceId)) {
+        val parentChildPair = RelationInferenceEngine.asParentChildPair(normalized)
+        if (parentChildPair != null) {
+            val (parentId, childId) = parentChildPair
+            if (isAncestor(existingEdges, possibleAncestorId = childId, descendantId = parentId)) {
                 return ValidationResult.Invalid(
                     "Impossible generational cycle: the child is already an ancestor of the selected parent."
                 )
@@ -136,9 +139,8 @@ object RelationValidator {
         if (possibleAncestorId == descendantId) return true
         val parentsByChild = mutableMapOf<String, MutableList<String>>()
         for (edge in edges) {
-            if (edge.type == RelationType.PARENT_OF) {
-                parentsByChild.getOrPut(edge.targetId) { mutableListOf() }.add(edge.sourceId)
-            }
+            val pair = RelationInferenceEngine.asParentChildPair(edge) ?: continue
+            parentsByChild.getOrPut(pair.second) { mutableListOf() }.add(pair.first)
         }
 
         val visited = mutableSetOf(descendantId)

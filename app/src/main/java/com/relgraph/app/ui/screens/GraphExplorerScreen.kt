@@ -17,10 +17,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.FitScreen
+import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MyLocation
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -66,10 +69,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.relgraph.app.domain.inference.PredictedRelation
+import com.relgraph.app.domain.inference.PredictionConfidence
 import com.relgraph.app.domain.model.LayoutMode
+import com.relgraph.app.domain.search.RelationTypeItem
 import com.relgraph.app.ui.components.AvatarCircle
 import com.relgraph.app.ui.components.CircleTagSelector
 import com.relgraph.app.ui.components.GraphCanvas
+import com.relgraph.app.ui.components.RelationSelectorField
+import com.relgraph.app.ui.components.SuggestedRelationsSheet
 import com.relgraph.app.ui.state.ExportConfig
 import com.relgraph.app.ui.state.RelGraphUiState
 import com.relgraph.app.ui.state.RelGraphViewModel
@@ -83,6 +91,7 @@ fun GraphExplorerScreen(
     snackbarHostState: SnackbarHostState,
     onSwitchProfile: () -> Unit,
     onOpenPathFinder: (String?) -> Unit,
+    onOpenAddFamily: () -> Unit,
     onOpenJoinMerge: (initialTab: Int, mergeSeedId: String?) -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -94,12 +103,27 @@ fun GraphExplorerScreen(
     var showQuickLinkForNodeId by remember { mutableStateOf<String?>(null) }
     var createFirstRootNode by remember { mutableStateOf(false) }
     var showPersonSheet by remember { mutableStateOf(false) }
+    var tappedGhost by remember { mutableStateOf<PredictedRelation?>(null) }
+    var relationFilterItem by remember { mutableStateOf<RelationTypeItem?>(null) }
 
-    val activeFilterCount = remember(uiState.filter) {
+    val displayedEdges = remember(uiState.visibleEdges, relationFilterItem) {
+        val rf = relationFilterItem ?: return@remember uiState.visibleEdges
+        uiState.visibleEdges.filter { edge ->
+            if (rf.baseType == com.relgraph.app.domain.model.RelationType.CUSTOM) {
+                edge.type == com.relgraph.app.domain.model.RelationType.CUSTOM &&
+                    edge.customForwardLabel.equals(rf.forwardLabel, ignoreCase = true)
+            } else {
+                edge.type == rf.baseType
+            }
+        }
+    }
+
+    val activeFilterCount = remember(uiState.filter, relationFilterItem) {
         var count = 0
         if (uiState.filter.maxDepth != null) count++
         if (uiState.filter.familyOnly) count++
         if (uiState.filter.allowedTags.isNotEmpty()) count++
+        if (relationFilterItem != null) count++
         count
     }
 
@@ -180,6 +204,23 @@ fun GraphExplorerScreen(
                             onDismissRequest = { showMoreMenu = false }
                         ) {
                             DropdownMenuItem(
+                                text = { Text("Add Whole Family") },
+                                leadingIcon = { Icon(Icons.Rounded.GroupAdd, contentDescription = null) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    viewModel.clearFamilyWizardSeedDraft()
+                                    onOpenAddFamily()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Suggested Relations (${uiState.predictedRelations.size})") },
+                                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    viewModel.openPredictionsSheet()
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Path Finder") },
                                 leadingIcon = { Icon(Icons.Rounded.Route, contentDescription = null) },
                                 onClick = {
@@ -233,6 +274,15 @@ fun GraphExplorerScreen(
                         containerColor = MaterialTheme.colorScheme.surfaceVariant
                     ) {
                         Icon(Icons.Rounded.MyLocation, contentDescription = "Center on Me")
+                    }
+                    SmallFloatingActionButton(
+                        onClick = {
+                            viewModel.clearFamilyWizardSeedDraft()
+                            onOpenAddFamily()
+                        },
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    ) {
+                        Icon(Icons.Rounded.GroupAdd, contentDescription = "Add Whole Family")
                     }
                     FloatingActionButton(
                         onClick = {
@@ -314,7 +364,7 @@ fun GraphExplorerScreen(
             } else {
                 GraphCanvas(
                     nodes = uiState.visibleNodes,
-                    edges = uiState.visibleEdges,
+                    edges = displayedEdges,
                     layoutResult = uiState.layoutResult,
                     rootPersonId = activeProfile.rootPersonId,
                     selectedNodeId = uiState.selectedNodeId,
@@ -322,6 +372,9 @@ fun GraphExplorerScreen(
                     thumbnails = uiState.thumbnails,
                     fitAllRequestToken = uiState.fitAllRequestToken,
                     centerOnNodeRequest = uiState.centerOnNodeRequest,
+                    ghostPredictions = uiState.predictedRelations,
+                    showGhostPredictions = uiState.showGhostPredictions,
+                    onGhostTap = { pred -> tappedGhost = pred },
                     onNodeTap = { nodeId ->
                         viewModel.selectNode(nodeId)
                         showPersonSheet = true
@@ -389,6 +442,25 @@ fun GraphExplorerScreen(
                                 label = { Text("$activeFilterCount filter(s)") }
                             )
                         }
+                        if (uiState.predictedRelations.isNotEmpty()) {
+                            val highCount = uiState.predictedRelations.count { it.confidence == PredictionConfidence.HIGH }
+                            AssistChip(
+                                onClick = { viewModel.openPredictionsSheet() },
+                                label = {
+                                    Text(
+                                        if (highCount > 0) "$highCount suggested"
+                                        else "${uiState.predictedRelations.size} inferred"
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                            )
+                        }
+                        AssistChip(
+                            onClick = { viewModel.toggleShowGhostPredictions(!uiState.showGhostPredictions) },
+                            label = { Text(if (uiState.showGhostPredictions) "Ghosts: On" else "Ghosts: Off") }
+                        )
                     }
 
                     uiState.highlightedPath?.let { path ->
@@ -488,6 +560,7 @@ fun GraphExplorerScreen(
                     TextButton(
                         onClick = {
                             viewModel.updateFilter(com.relgraph.app.domain.model.GraphFilter())
+                            relationFilterItem = null
                         }
                     ) {
                         Text("Clear All")
@@ -533,6 +606,39 @@ fun GraphExplorerScreen(
                         }
                     )
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Show Predicted Ghost Edges", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Overlay unaccepted inferences as dashed lines",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = uiState.showGhostPredictions,
+                        onCheckedChange = { viewModel.toggleShowGhostPredictions(it) }
+                    )
+                }
+
+                RelationSelectorField(
+                    label = "Filter by Relation Type (Optional)",
+                    selected = relationFilterItem,
+                    allTypes = uiState.allRelationTypes,
+                    recentIds = uiState.recentRelationIds,
+                    onSelect = { item ->
+                        relationFilterItem = item
+                        viewModel.recordRecentRelation(item.id)
+                    },
+                    onCreateCustom = { f, i, c, s ->
+                        viewModel.saveCustomRelationType(f, i, c, s)
+                    }
+                )
 
                 Text("Circle Tags", style = MaterialTheme.typography.labelLarge)
                 CircleTagSelector(
@@ -581,6 +687,11 @@ fun GraphExplorerScreen(
                 showPersonSheet = false
                 onOpenJoinMerge(0, selectedPerson.id)
             },
+            onFamilyQuickAction = { action ->
+                showPersonSheet = false
+                viewModel.prepareFamilyQuickAction(selectedPerson, action)
+                onOpenAddFamily()
+            },
             onExportBranchClick = {
                 showPersonSheet = false
                 viewModel.updateExportConfig(
@@ -605,11 +716,74 @@ fun GraphExplorerScreen(
             anchorNode = linkAnchor,
             allNodes = uiState.allNodes,
             availableTags = uiState.availableCircleTags,
+            allRelationTypes = uiState.allRelationTypes,
+            recentRelationIds = uiState.recentRelationIds,
+            onRecordRecentRelation = { viewModel.recordRecentRelation(it) },
+            onCreateCustomRelation = { f, i, c, s -> viewModel.saveCustomRelationType(f, i, c, s) },
             onAddExistingEdge = { edge -> viewModel.addRelationEdge(edge) },
             onAddNewPersonAndEdge = { person, anchorId, type, anchorIsSource, fwd, inv, note ->
                 viewModel.addPersonAndLink(person, anchorId, type, anchorIsSource, fwd, inv, note)
             },
             onDismiss = { showQuickLinkForNodeId = null }
+        )
+    }
+
+    if (uiState.showPredictionsSheet) {
+        SuggestedRelationsSheet(
+            workspaceId = activeProfile.workspaceId,
+            predictions = uiState.predictedRelations,
+            allNodes = uiState.allNodes,
+            allRelationTypes = uiState.allRelationTypes,
+            recentRelationIds = uiState.recentRelationIds,
+            onAccept = { pred, overrideEdge -> viewModel.acceptPrediction(pred, overrideEdge) },
+            onAcceptAllHigh = { viewModel.acceptAllHighPredictions() },
+            onDismissPrediction = { pred -> viewModel.dismissPrediction(pred) },
+            onCreateCustomRelation = { f, i, c, s -> viewModel.saveCustomRelationType(f, i, c, s) },
+            onRecordRecentRelation = { viewModel.recordRecentRelation(it) },
+            onClose = { viewModel.dismissPredictionsSheet() }
+        )
+    }
+
+    tappedGhost?.let { ghost ->
+        val nodeMap = remember(uiState.allNodes) { uiState.allNodes.associateBy { it.id } }
+        val fromName = nodeMap[ghost.fromId]?.displayLabel ?: "Unknown"
+        val toName = nodeMap[ghost.toId]?.displayLabel ?: "Unknown"
+        AlertDialog(
+            onDismissRequest = { tappedGhost = null },
+            title = { Text("Predicted Relation (${ghost.confidence.label})") },
+            text = {
+                Text("$fromName — ${ghost.suggestedForwardLabel} → $toName\n\n${ghost.reasonText}")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.acceptPrediction(ghost)
+                        tappedGhost = null
+                    }
+                ) {
+                    Text("Accept")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            viewModel.dismissPrediction(ghost)
+                            tappedGhost = null
+                        }
+                    ) {
+                        Text("Dismiss")
+                    }
+                    TextButton(
+                        onClick = {
+                            tappedGhost = null
+                            viewModel.openPredictionsSheet()
+                        }
+                    ) {
+                        Text("Review All")
+                    }
+                }
+            }
         )
     }
 

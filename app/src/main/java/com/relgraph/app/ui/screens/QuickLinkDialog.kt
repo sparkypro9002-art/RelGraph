@@ -40,7 +40,10 @@ import com.relgraph.app.domain.model.Gender
 import com.relgraph.app.domain.model.PersonNode
 import com.relgraph.app.domain.model.RelationEdge
 import com.relgraph.app.domain.model.RelationType
+import com.relgraph.app.domain.search.RelationSearchEngine
+import com.relgraph.app.domain.search.RelationTypeItem
 import com.relgraph.app.ui.components.CircleTagSelector
+import com.relgraph.app.ui.components.RelationSelectorField
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -51,6 +54,12 @@ fun QuickLinkDialog(
     anchorNode: PersonNode,
     allNodes: List<PersonNode>,
     availableTags: List<String>,
+    allRelationTypes: List<RelationTypeItem> = RelationSearchEngine.builtInCatalog,
+    recentRelationIds: List<String> = emptyList(),
+    onRecordRecentRelation: (String) -> Unit = {},
+    onCreateCustomRelation: (String, String, String, Boolean) -> RelationTypeItem = { f, i, c, s ->
+        RelationTypeItem("custom_${UUID.randomUUID()}", f, i, c, s, RelationType.CUSTOM, false)
+    },
     onAddExistingEdge: suspend (RelationEdge) -> ValidationResult,
     onAddNewPersonAndEdge: suspend (
         newPerson: PersonNode,
@@ -77,11 +86,13 @@ fun QuickLinkDialog(
     var newTags by remember { mutableStateOf(setOf("Family")) }
     var isPlaceholder by remember { mutableStateOf(false) }
 
-    var relationType by remember { mutableStateOf(RelationType.PARENT_OF) }
-    var typeMenuExpanded by remember { mutableStateOf(false) }
+    var selectedRelationItem by remember(allRelationTypes) {
+        mutableStateOf(
+            allRelationTypes.firstOrNull { it.id == "builtin_parent" }
+                ?: allRelationTypes.firstOrNull()
+        )
+    }
     var anchorIsSource by remember { mutableStateOf(true) }
-    var customForward by remember { mutableStateOf("") }
-    var customInverse by remember { mutableStateOf("") }
     var contextNote by remember { mutableStateOf("") }
 
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -92,6 +103,9 @@ fun QuickLinkDialog(
     } else {
         candidateExisting.firstOrNull { it.id == selectedExistingId }?.displayLabel ?: "Selected Person"
     }
+
+    val fromPreviewName = if (anchorIsSource) anchorNode.displayLabel else otherLabel
+    val toPreviewName = if (anchorIsSource) otherLabel else anchorNode.displayLabel
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -199,43 +213,28 @@ fun QuickLinkDialog(
                     )
                 }
 
-                ExposedDropdownMenuBox(
-                    expanded = typeMenuExpanded,
-                    onExpandedChange = { typeMenuExpanded = it }
-                ) {
-                    OutlinedTextField(
-                        value = relationType.displayName,
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Relation Type") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(typeMenuExpanded) },
-                        modifier = Modifier
-                            .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled = true)
-                            .fillMaxWidth()
-                    )
-                    ExposedDropdownMenu(
-                        expanded = typeMenuExpanded,
-                        onDismissRequest = { typeMenuExpanded = false }
-                    ) {
-                        RelationType.entries.forEach { t ->
-                            DropdownMenuItem(
-                                text = { Text(t.displayName) },
-                                onClick = {
-                                    relationType = t
-                                    typeMenuExpanded = false
-                                    errorMessage = null
-                                }
-                            )
-                        }
+                RelationSelectorField(
+                    label = "Relation Type",
+                    selected = selectedRelationItem,
+                    allTypes = allRelationTypes,
+                    recentIds = recentRelationIds,
+                    fromName = fromPreviewName,
+                    toName = toPreviewName,
+                    allowSwap = true,
+                    onSwapDirection = { anchorIsSource = !anchorIsSource; errorMessage = null },
+                    onSelect = { item ->
+                        selectedRelationItem = item
+                        errorMessage = null
+                    },
+                    onCreateCustom = { fwd, inv, cat, sym ->
+                        val created = onCreateCustomRelation(fwd, inv, cat, sym)
+                        selectedRelationItem = created
+                        created
                     }
-                }
+                )
 
-                if (!relationType.isSymmetric) {
-                    val fwdText = if (relationType == RelationType.CUSTOM) {
-                        customForward.ifBlank { "Forward" }
-                    } else {
-                        relationType.forwardLabel
-                    }
+                val chosenItem = selectedRelationItem
+                if (chosenItem != null && !chosenItem.isSymmetric) {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("Direction", style = MaterialTheme.typography.labelMedium)
                         Row(
@@ -243,33 +242,16 @@ fun QuickLinkDialog(
                             modifier = Modifier.clickable { anchorIsSource = true; errorMessage = null }
                         ) {
                             RadioButton(selected = anchorIsSource, onClick = { anchorIsSource = true; errorMessage = null })
-                            Text("${anchorNode.displayLabel} → $fwdText → $otherLabel", style = MaterialTheme.typography.bodySmall)
+                            Text("${anchorNode.displayLabel} → ${chosenItem.forwardLabel} → $otherLabel", style = MaterialTheme.typography.bodySmall)
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.clickable { anchorIsSource = false; errorMessage = null }
                         ) {
                             RadioButton(selected = !anchorIsSource, onClick = { anchorIsSource = false; errorMessage = null })
-                            Text("$otherLabel → $fwdText → ${anchorNode.displayLabel}", style = MaterialTheme.typography.bodySmall)
+                            Text("$otherLabel → ${chosenItem.forwardLabel} → ${anchorNode.displayLabel}", style = MaterialTheme.typography.bodySmall)
                         }
                     }
-                }
-
-                if (relationType == RelationType.CUSTOM) {
-                    OutlinedTextField(
-                        value = customForward,
-                        onValueChange = { customForward = it; errorMessage = null },
-                        label = { Text("Forward Label (e.g., Coach of)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = customInverse,
-                        onValueChange = { customInverse = it; errorMessage = null },
-                        label = { Text("Inverse Label (e.g., Coached by)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
 
                 OutlinedTextField(
@@ -293,8 +275,11 @@ fun QuickLinkDialog(
         },
         confirmButton = {
             Button(
-                enabled = !isSaving,
+                enabled = !isSaving && selectedRelationItem != null,
                 onClick = {
+                    val item = selectedRelationItem ?: return@Button
+                    val customFwd = if (item.baseType == RelationType.CUSTOM) item.forwardLabel else ""
+                    val customInv = if (item.baseType == RelationType.CUSTOM) item.inverseLabel else ""
                     if (createNewPerson) {
                         val trimmedName = newFullName.trim()
                         if (trimmedName.isEmpty()) {
@@ -314,15 +299,18 @@ fun QuickLinkDialog(
                             val result = onAddNewPersonAndEdge(
                                 newNode,
                                 anchorNode.id,
-                                relationType,
+                                item.baseType,
                                 anchorIsSource,
-                                customForward,
-                                customInverse,
+                                customFwd,
+                                customInv,
                                 contextNote
                             )
                             isSaving = false
                             when (result) {
-                                is ValidationResult.Valid -> onDismiss()
+                                is ValidationResult.Valid -> {
+                                    onRecordRecentRelation(item.id)
+                                    onDismiss()
+                                }
                                 is ValidationResult.Invalid -> errorMessage = result.reason
                             }
                         }
@@ -341,15 +329,18 @@ fun QuickLinkDialog(
                                     workspaceId = workspaceId,
                                     sourceId = s,
                                     targetId = t,
-                                    type = relationType,
-                                    customForwardLabel = customForward,
-                                    customInverseLabel = customInverse,
+                                    type = item.baseType,
+                                    customForwardLabel = customFwd,
+                                    customInverseLabel = customInv,
                                     contextNote = contextNote
                                 )
                             )
                             isSaving = false
                             when (result) {
-                                is ValidationResult.Valid -> onDismiss()
+                                is ValidationResult.Valid -> {
+                                    onRecordRecentRelation(item.id)
+                                    onDismiss()
+                                }
                                 is ValidationResult.Invalid -> errorMessage = result.reason
                             }
                         }

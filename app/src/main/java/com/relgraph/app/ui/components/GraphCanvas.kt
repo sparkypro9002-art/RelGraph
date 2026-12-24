@@ -49,6 +49,8 @@ import androidx.compose.ui.unit.sp
 import com.relgraph.app.domain.graph.GraphLayoutResult
 import com.relgraph.app.domain.graph.GraphPoint
 import com.relgraph.app.domain.graph.PathResult
+import com.relgraph.app.domain.inference.PredictedRelation
+import com.relgraph.app.domain.inference.PredictionConfidence
 import com.relgraph.app.domain.model.PersonNode
 import com.relgraph.app.domain.model.RelationEdge
 import com.relgraph.app.domain.model.RelationType
@@ -77,6 +79,9 @@ fun GraphCanvas(
     thumbnails: Map<String, ImageBitmap>,
     fitAllRequestToken: Int,
     centerOnNodeRequest: Pair<String, Int>?,
+    ghostPredictions: List<PredictedRelation> = emptyList(),
+    showGhostPredictions: Boolean = false,
+    onGhostTap: (PredictedRelation) -> Unit = {},
     onNodeTap: (String) -> Unit,
     onCanvasTap: () -> Unit,
     modifier: Modifier = Modifier
@@ -98,6 +103,9 @@ fun GraphCanvas(
 
     val latestNodes by rememberUpdatedState(nodes)
     val latestPositions by rememberUpdatedState(layoutResult.positions)
+    val latestGhosts by rememberUpdatedState(ghostPredictions)
+    val latestShowGhosts by rememberUpdatedState(showGhostPredictions)
+    val latestOnGhostTap by rememberUpdatedState(onGhostTap)
     val latestOnNodeTap by rememberUpdatedState(onNodeTap)
     val latestOnCanvasTap by rememberUpdatedState(onCanvasTap)
 
@@ -262,6 +270,27 @@ fun GraphCanvas(
 
                             if (closestId != null) {
                                 latestOnNodeTap(closestId)
+                            } else if (latestShowGhosts && latestGhosts.isNotEmpty()) {
+                                var hitGhost: PredictedRelation? = null
+                                var bestDist = minHitRadiusPx
+                                for (ghost in latestGhosts) {
+                                    val sPt = positions[ghost.fromId] ?: continue
+                                    val tPt = positions[ghost.toId] ?: continue
+                                    val sx = sPt.x * z + p.x
+                                    val sy = sPt.y * z + p.y
+                                    val tx = tPt.x * z + p.x
+                                    val ty = tPt.y * z + p.y
+                                    val dist = pointToSegmentDistance(tapOffset.x, tapOffset.y, sx, sy, tx, ty)
+                                    if (dist <= bestDist) {
+                                        bestDist = dist
+                                        hitGhost = ghost
+                                    }
+                                }
+                                if (hitGhost != null) {
+                                    latestOnGhostTap(hitGhost)
+                                } else {
+                                    latestOnCanvasTap()
+                                }
                             } else {
                                 latestOnCanvasTap()
                             }
@@ -425,6 +454,50 @@ fun GraphCanvas(
                                 topLeft = topLeft
                             )
                         }
+                    }
+                }
+            }
+
+            // 1.5 Ghost predicted edges (dashed, translucent, tappable)
+            if (showGhostPredictions && ghostPredictions.isNotEmpty()) {
+                val ghostDash = PathEffect.dashPathEffect(floatArrayOf(12f * z, 9f * z), 0f)
+                for (ghost in ghostPredictions) {
+                    val sPt = positions[ghost.fromId] ?: continue
+                    val tPt = positions[ghost.toId] ?: continue
+                    val start = toScreen(sPt)
+                    val end = toScreen(tPt)
+                    val ghostColor = when (ghost.confidence) {
+                        PredictionConfidence.HIGH -> colorScheme.tertiary.copy(alpha = 0.72f)
+                        PredictionConfidence.MEDIUM -> colorScheme.secondary.copy(alpha = 0.60f)
+                        PredictionConfidence.LOW -> colorScheme.outline.copy(alpha = 0.50f)
+                    }
+                    drawLine(
+                        color = ghostColor,
+                        start = start,
+                        end = end,
+                        strokeWidth = (2.4f * z).coerceIn(1.5f, 3.8f),
+                        pathEffect = ghostDash,
+                        cap = StrokeCap.Round
+                    )
+                    if (showEdgeLabels) {
+                        val mid = Offset((start.x + end.x) * 0.5f, (start.y + end.y) * 0.5f)
+                        val measured = textMeasurer.measure(
+                            text = "? ${ghost.suggestedForwardLabel.take(12)}",
+                            style = edgeLabelStyle.copy(color = ghostColor),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val topLeft = Offset(
+                            x = mid.x - measured.size.width * 0.5f,
+                            y = mid.y - measured.size.height * 0.5f
+                        )
+                        drawRoundRect(
+                            color = colorScheme.surface.copy(alpha = 0.85f),
+                            topLeft = Offset(topLeft.x - 5f, topLeft.y - 2f),
+                            size = Size(measured.size.width + 10f, measured.size.height + 4f),
+                            cornerRadius = CornerRadius(8f, 8f)
+                        )
+                        drawText(textLayoutResult = measured, topLeft = topLeft)
                     }
                 }
             }
@@ -595,6 +668,26 @@ private fun DrawScope.drawDotGrid(pan: Offset, zoom: Float, dotColor: Color) {
         }
         x += spacing
     }
+}
+
+private fun pointToSegmentDistance(
+    px: Float,
+    py: Float,
+    x1: Float,
+    y1: Float,
+    x2: Float,
+    y2: Float
+): Float {
+    val dx = x2 - x1
+    val dy = y2 - y1
+    val lenSq = dx * dx + dy * dy
+    if (lenSq < 0.0001f) {
+        return sqrt((px - x1) * (px - x1) + (py - y1) * (py - y1))
+    }
+    val t = (((px - x1) * dx + (py - y1) * dy) / lenSq).coerceIn(0f, 1f)
+    val projX = x1 + t * dx
+    val projY = y1 + t * dy
+    return sqrt((px - projX) * (px - projX) + (py - projY) * (py - projY))
 }
 
 private fun quadraticPoint(p0: Offset, p1: Offset, p2: Offset, t: Float): Offset {

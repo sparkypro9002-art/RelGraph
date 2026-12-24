@@ -1,5 +1,7 @@
 package com.relgraph.app.domain.graph
 
+import com.relgraph.app.domain.inference.RelationInferenceEngine
+import com.relgraph.app.domain.inference.SemanticRole
 import com.relgraph.app.domain.model.Gender
 import com.relgraph.app.domain.model.PersonNode
 import com.relgraph.app.domain.model.RelationEdge
@@ -231,12 +233,26 @@ object PathAndKinshipEngine {
                 RelationType.COLLEAGUE_OF -> Quad(StepKind.COLLEAGUE, "Colleague", StepKind.COLLEAGUE, "Colleague")
                 RelationType.MENTOR_OF -> Quad(StepKind.MENTEE, "Mentee", StepKind.MENTOR, "Mentor")
                 RelationType.NEIGHBOR_OF -> Quad(StepKind.NEIGHBOR, "Neighbor", StepKind.NEIGHBOR, "Neighbor")
-                RelationType.CUSTOM -> Quad(
-                    StepKind.CUSTOM,
-                    edge.customForwardLabel.ifBlank { "Connected" },
-                    StepKind.CUSTOM,
-                    edge.customInverseLabel.ifBlank { "Connected" }
-                )
+                RelationType.CUSTOM -> {
+                    val norm = RelationInferenceEngine.normalizeEdge(edge)
+                    when (norm?.role) {
+                        SemanticRole.PARENT -> {
+                            if (norm.fromId == edge.sourceId) {
+                                Quad(StepKind.CHILD, edge.customForwardLabel.ifBlank { "Child" }, StepKind.PARENT, edge.customInverseLabel.ifBlank { "Parent" })
+                            } else {
+                                Quad(StepKind.PARENT, edge.customForwardLabel.ifBlank { "Parent" }, StepKind.CHILD, edge.customInverseLabel.ifBlank { "Child" })
+                            }
+                        }
+                        SemanticRole.FULL_SIBLING -> Quad(StepKind.SIBLING, "Sibling", StepKind.SIBLING, "Sibling")
+                        SemanticRole.SPOUSE -> Quad(StepKind.SPOUSE, "Spouse", StepKind.SPOUSE, "Spouse")
+                        else -> Quad(
+                            StepKind.CUSTOM,
+                            edge.customForwardLabel.ifBlank { "Connected" },
+                            StepKind.CUSTOM,
+                            edge.customInverseLabel.ifBlank { "Connected" }
+                        )
+                    }
+                }
             }
 
             adj.getOrPut(edge.sourceId) { mutableListOf() }.add(

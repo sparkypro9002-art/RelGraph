@@ -1,5 +1,6 @@
 package com.relgraph.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -71,6 +72,7 @@ data class PersonNodeEntity(
     val avatarPath: String?,
     val circleTags: String,
     val isPlaceholder: Boolean,
+    val batchId: String? = null,
     val createdAt: Long,
     val updatedAt: Long
 )
@@ -112,5 +114,28 @@ data class RelationEdgeEntity(
     val customForwardLabel: String,
     val customInverseLabel: String,
     val contextNote: String,
+    @ColumnInfo(defaultValue = "'MANUAL'")
+    val origin: String = "MANUAL",
+    val batchId: String? = null,
+    val createdAt: Long
+)
+
+@Entity(
+    tableName = "dismissed_predictions",
+    primaryKeys = ["profileId", "canonicalKey"]
+)
+data class DismissedPredictionEntity(
+    val profileId: String,
+    val canonicalKey: String,
+    val createdAt: Long
+)
+
+@Entity(tableName = "creation_batches")
+data class CreationBatchEntity(
+    @PrimaryKey val batchId: String,
+    val profileId: String,
+    val label: String,
+    val createdNodeIdsJson: String,
+    val createdEdgeIdsJson: String,
     val createdAt: Long
 )

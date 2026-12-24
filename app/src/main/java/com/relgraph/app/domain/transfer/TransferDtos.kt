@@ -4,7 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 const val RELGRAPH_FORMAT_ID = "relgraph-offline-export"
-const val RELGRAPH_SCHEMA_VERSION = 1
+const val RELGRAPH_SCHEMA_VERSION = 2
 
 object TransferJson {
     val json: Json = Json {
@@ -32,7 +32,26 @@ data class WorkspaceTransferPayload(
     val exportedAt: Long = 0L,
     val rootPersonId: String? = null,
     val nodes: List<PersonTransferDto> = emptyList(),
-    val edges: List<EdgeTransferDto> = emptyList()
+    val edges: List<EdgeTransferDto> = emptyList(),
+    val dismissedPredictions: List<DismissedPredictionDto> = emptyList(),
+    val creationBatches: List<CreationBatchDto> = emptyList()
+)
+
+@Serializable
+data class DismissedPredictionDto(
+    val profileId: String = "",
+    val canonicalKey: String,
+    val createdAt: Long = 0L
+)
+
+@Serializable
+data class CreationBatchDto(
+    val batchId: String,
+    val profileId: String = "",
+    val label: String,
+    val createdNodeIds: List<String> = emptyList(),
+    val createdEdgeIds: List<String> = emptyList(),
+    val createdAt: Long = 0L
 )
 
 /**
@@ -53,6 +72,7 @@ data class PersonTransferDto(
     val notes: String = "",
     val circleTags: List<String> = emptyList(),
     val isPlaceholder: Boolean = false,
+    val batchId: String? = null,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L
 )
@@ -66,5 +86,7 @@ data class EdgeTransferDto(
     val customForwardLabel: String = "",
     val customInverseLabel: String = "",
     val contextNote: String = "",
+    val origin: String = "MANUAL",
+    val batchId: String? = null,
     val createdAt: Long = 0L
 )

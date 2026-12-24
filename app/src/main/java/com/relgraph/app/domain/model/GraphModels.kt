@@ -85,9 +85,13 @@ data class PersonNode(
     val avatarPath: String? = null,
     val circleTags: List<String> = emptyList(),
     val isPlaceholder: Boolean = false,
+    val batchId: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 ) {
+    val isGroupNode: Boolean
+        get() = circleTags.any { it.equals("Group", ignoreCase = true) }
+
     val displayLabel: String
         get() = nickname.trim().ifBlank { fullName.trim() }
 
@@ -111,8 +115,13 @@ data class RelationEdge(
     val customForwardLabel: String = "",
     val customInverseLabel: String = "",
     val contextNote: String = "",
+    val origin: String = ORIGIN_MANUAL,
+    val batchId: String? = null,
     val createdAt: Long = System.currentTimeMillis()
 ) {
+    val isInferredAccepted: Boolean
+        get() = origin == ORIGIN_INFERRED_ACCEPTED
+
     fun labelFromPerspective(fromNodeId: String): String {
         val isForward = fromNodeId == sourceId
         return if (type == RelationType.CUSTOM) {
@@ -127,7 +136,27 @@ data class RelationEdge(
         targetId -> sourceId
         else -> null
     }
+
+    companion object {
+        const val ORIGIN_MANUAL = "MANUAL"
+        const val ORIGIN_INFERRED_ACCEPTED = "INFERRED_ACCEPTED"
+    }
 }
+
+data class DismissedPrediction(
+    val profileId: String,
+    val canonicalKey: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+data class CreationBatch(
+    val batchId: String,
+    val profileId: String,
+    val label: String,
+    val createdNodeIds: List<String>,
+    val createdEdgeIds: List<String>,
+    val createdAt: Long = System.currentTimeMillis()
+)
 
 data class GraphFilter(
     val maxDepth: Int? = null, // null = All, 1..3 = degrees

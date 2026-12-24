@@ -21,10 +21,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -54,7 +58,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import com.relgraph.app.domain.search.RelationSearchEngine
 import com.relgraph.app.domain.security.PinSecurity
+import com.relgraph.app.ui.components.InlineCreateRelationCard
 import com.relgraph.app.ui.state.RelGraphUiState
 import com.relgraph.app.ui.state.RelGraphViewModel
 
@@ -69,6 +75,17 @@ fun SettingsScreen(
     val activeProfile = uiState.activeProfile ?: return
     var showPinDialog by remember { mutableStateOf(false) }
     var newTagText by remember { mutableStateOf("") }
+    var relSearchQuery by remember { mutableStateOf("") }
+    var showCreateCustomRel by remember { mutableStateOf(false) }
+
+    val filteredRelationTypes = remember(relSearchQuery, uiState.allRelationTypes, uiState.recentRelationIds) {
+        RelationSearchEngine.filterAndRankRelations(
+            query = relSearchQuery,
+            allTypes = uiState.allRelationTypes,
+            selectedCategory = null,
+            recentIds = uiState.recentRelationIds
+        )
+    }
 
     val biometricAvailable = remember(activity) {
         BiometricManager.from(activity).canAuthenticate(
@@ -195,6 +212,158 @@ fun SettingsScreen(
                                 checked = activeProfile.biometricEnabled,
                                 onCheckedChange = { viewModel.toggleBiometric(it) }
                             )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text("Auto-accept High-confidence inferred relations", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Only HIGH confidence; respects dismissed predictions",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = uiState.autoAcceptHighInferred,
+                            onCheckedChange = { viewModel.toggleAutoAcceptHighInferred(it) }
+                        )
+                    }
+                }
+            }
+
+            // Recent Batches (Undo safely)
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Recent Batches (${uiState.creationBatches.size})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    if (uiState.creationBatches.isEmpty()) {
+                        Text(
+                            "No family batches saved yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        uiState.creationBatches.take(10).forEach { batch ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(batch.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        "${batch.createdNodeIds.size} people • ${batch.createdEdgeIds.size} links",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                OutlinedButton(onClick = { viewModel.undoBatch(batch.batchId) }) {
+                                    Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Undo")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Relation Types Manager with persistent search bar
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Relation Types", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        TextButton(onClick = { showCreateCustomRel = !showCreateCustomRel }) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("New")
+                        }
+                    }
+                    OutlinedTextField(
+                        value = relSearchQuery,
+                        onValueChange = { relSearchQuery = it },
+                        placeholder = { Text("Search dad, bro, in-law, work…") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (relSearchQuery.isNotEmpty()) {
+                                IconButton(onClick = { relSearchQuery = "" }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (showCreateCustomRel) {
+                        InlineCreateRelationCard(
+                            initialForward = relSearchQuery.trim(),
+                            categories = listOf("Family", "Extended Family", "Social", "School", "Work", "Custom"),
+                            onCancel = { showCreateCustomRel = false },
+                            onSave = { f, i, c, s ->
+                                viewModel.saveCustomRelationType(f, i, c, s)
+                                showCreateCustomRel = false
+                                relSearchQuery = ""
+                            }
+                        )
+                    }
+                    if (filteredRelationTypes.isEmpty()) {
+                        Text(
+                            "No matching relations.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        filteredRelationTypes.take(20).forEach { item ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (item.isSymmetric) item.forwardLabel else "${item.forwardLabel} ↔ ${item.inverseLabel}",
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                    Text(
+                                        text = item.category + if (!item.isBuiltIn) " • Custom" else "",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (!item.isBuiltIn) {
+                                    IconButton(onClick = { viewModel.deleteCustomRelationType(item.id) }) {
+                                        Icon(
+                                            Icons.Rounded.Delete,
+                                            contentDescription = "Delete custom relation",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
