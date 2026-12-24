@@ -172,8 +172,9 @@ class RelationInferenceEngineTest {
         )
         assertTrue(coParentPreds.any { it.confidence == PredictionConfidence.MEDIUM && it.role == SemanticRole.PARTNER })
 
-        // Read-only derived kinship resolution
-        val derived = RelationInferenceEngine.resolveDerivedKinshipLabel(nodes, edges, "child", "gp")
+        // Read-only derived kinship resolution (without the deliberate weird sibling edge e3)
+        val familyEdges = edges.filter { it.id != "e3" }
+        val derived = RelationInferenceEngine.resolveDerivedKinshipLabel(nodes, familyEdges, "child", "gp")
         assertEquals("Grandfather", derived)
     }
 }

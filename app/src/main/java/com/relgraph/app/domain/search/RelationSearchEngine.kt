@@ -129,7 +129,7 @@ object RelationSearchEngine {
         item: RelationTypeItem,
         query: String,
         compactQuery: String,
-        expandedTerms: Set<String>
+        expandedTerms: List<String>
     ): Int? {
         val fwd = normalizeText(item.forwardLabel)
         val inv = normalizeText(item.inverseLabel)
@@ -168,24 +168,36 @@ object RelationSearchEngine {
             return 3
         }
 
-        // Tier 4: Alias / synonym match
-        for (term in expandedTerms) {
+        // Tier 4+: Ordered alias / synonym match (primary alias term & forward-label prefix ranked highest)
+        var bestAliasScore: Int? = null
+        expandedTerms.forEachIndexed { idx, term ->
             val tCompact = compact(term)
-            if (fwd.contains(term) || inv.contains(term) || cat.contains(term) ||
+            val matches = fwd.contains(term) || inv.contains(term) || cat.contains(term) ||
                 fwdCompact.contains(tCompact) || invCompact.contains(tCompact)
-            ) {
-                return 4
+            if (matches) {
+                val sub = when {
+                    fwdClean == term || fwd.startsWith(term) -> 0
+                    invClean == term || inv.startsWith(term) -> 1
+                    else -> 2
+                }
+                val score = 4 + idx * 3 + sub
+                if (bestAliasScore == null || score < bestAliasScore) {
+                    bestAliasScore = score
+                }
             }
+        }
+        if (bestAliasScore != null) {
+            return bestAliasScore
         }
 
         return null
     }
 
-    private fun expandAliases(query: String, compactQuery: String): Set<String> {
-        val result = mutableSetOf<String>()
+    private fun expandAliases(query: String, compactQuery: String): List<String> {
+        val result = linkedSetOf<String>()
         aliasMap[query]?.let { result.addAll(it) }
         aliasMap[compactQuery]?.let { result.addAll(it) }
-        return result
+        return result.toList()
     }
 
     private fun normalizeText(raw: String): String =
