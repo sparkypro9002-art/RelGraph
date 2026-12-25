@@ -51,7 +51,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
@@ -200,21 +199,21 @@ fun SearchableRelationPickerSheet(
     }
 
     // Debounced off-main-thread search/ranking so rapid typing never drops frames
-    val filtered by produceState(
-        initialValue = RelationSearchEngine.filterAndRankRelations(
-            query = "",
-            allTypes = allTypes,
-            selectedCategory = selectedCategory,
-            recentIds = recentIds
-        ),
-        key1 = query,
-        key2 = selectedCategory,
-        key3 = allTypes
-    ) {
+    var filtered by remember {
+        mutableStateOf(
+            RelationSearchEngine.filterAndRankRelations(
+                query = "",
+                allTypes = allTypes,
+                selectedCategory = selectedCategory,
+                recentIds = recentIds
+            )
+        )
+    }
+    LaunchedEffect(query, selectedCategory, allTypes, recentIds) {
         if (query.isNotEmpty()) {
             delay(130L)
         }
-        value = withContext(Dispatchers.Default) {
+        filtered = withContext(Dispatchers.Default) {
             RelationSearchEngine.filterAndRankRelations(
                 query = query,
                 allTypes = allTypes,

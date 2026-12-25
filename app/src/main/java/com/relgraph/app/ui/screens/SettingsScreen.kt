@@ -47,9 +47,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
@@ -82,21 +82,21 @@ fun SettingsScreen(
     var relSearchQuery by remember { mutableStateOf("") }
     var showCreateCustomRel by remember { mutableStateOf(false) }
 
-    val filteredRelationTypes by produceState(
-        initialValue = RelationSearchEngine.filterAndRankRelations(
-            query = "",
-            allTypes = uiState.allRelationTypes,
-            selectedCategory = null,
-            recentIds = uiState.recentRelationIds
-        ),
-        key1 = relSearchQuery,
-        key2 = uiState.allRelationTypes,
-        key3 = uiState.recentRelationIds
-    ) {
+    var filteredRelationTypes by remember {
+        mutableStateOf(
+            RelationSearchEngine.filterAndRankRelations(
+                query = "",
+                allTypes = uiState.allRelationTypes,
+                selectedCategory = null,
+                recentIds = uiState.recentRelationIds
+            )
+        )
+    }
+    LaunchedEffect(relSearchQuery, uiState.allRelationTypes, uiState.recentRelationIds) {
         if (relSearchQuery.isNotEmpty()) {
             delay(130L)
         }
-        value = withContext(Dispatchers.Default) {
+        filteredRelationTypes = withContext(Dispatchers.Default) {
             RelationSearchEngine.filterAndRankRelations(
                 query = relSearchQuery,
                 allTypes = uiState.allRelationTypes,
