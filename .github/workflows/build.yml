@@ -24,8 +24,11 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Run tests, lint, assemble debug & R8 fast APKs
-        run: gradle testDebugUnitTest lintDebug assembleDebug assembleFast --stacktrace
+      - name: Run tests, lint, and assemble debug APK
+        run: gradle testDebugUnitTest lintDebug assembleDebug --stacktrace
+
+      - name: Assemble R8-minified fast APK
+        run: gradle assembleFast --stacktrace
 
       - name: Rename APKs
         run: |
