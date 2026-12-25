@@ -1,6 +1,7 @@
 package com.relgraph.app.ui.state
 
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -55,6 +56,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@Immutable
 data class ExportConfig(
     val branchRootId: String? = null,
     val branchMaxDepth: Int = 2,
@@ -62,6 +64,7 @@ data class ExportConfig(
     val password: String = ""
 )
 
+@Immutable
 data class ImportUiState(
     val envelope: TransferEnvelope? = null,
     val awaitingPassword: Boolean = false,
@@ -73,12 +76,14 @@ data class ImportUiState(
     val isBusy: Boolean = false
 )
 
+@Immutable
 data class WorkspaceStats(
     val nodeCount: Int = 0,
     val edgeCount: Int = 0,
     val clusterCount: Int = 0
 )
 
+@Immutable
 data class RelGraphUiState(
     val isInitialized: Boolean = false,
     val workspaces: List<Workspace> = emptyList(),
@@ -119,7 +124,9 @@ data class RelGraphUiState(
     val autoAcceptHighInferred: Boolean = false,
     val showPredictionsSheet: Boolean = false,
     val creationBatches: List<CreationBatch> = emptyList(),
-    val familyWizardSeedDraft: FamilyDraft? = null
+    val familyWizardSeedDraft: FamilyDraft? = null,
+    val lowPowerGraphMode: Boolean = false,
+    val isActionBusy: Boolean = false
 ) {
     val activeProfile: UserProfile?
         get() = profiles.firstOrNull { it.id == activeProfileId }
@@ -162,7 +169,8 @@ class RelGraphViewModel(
     private val _uiState = MutableStateFlow(
         RelGraphUiState(
             availableCircleTags = repository.getCustomCircleTags(),
-            allRelationTypes = repository.getAllRelationTypes()
+            allRelationTypes = repository.getAllRelationTypes(),
+            lowPowerGraphMode = repository.getLowPowerGraphMode()
         )
     )
     val uiState: StateFlow<RelGraphUiState> = _uiState.asStateFlow()
@@ -495,7 +503,7 @@ class RelGraphViewModel(
         val targetId = _uiState.value.pendingUnlockProfileId ?: return
         val profile = _uiState.value.profiles.firstOrNull { it.id == targetId } ?: return
         val snapshot = repository.getLockoutSnapshot(targetId)
-        val now = System.currentTimeMillis()
+        val now = repository.monotonicNowMs()
         if (snapshot.isLockedOut(now)) {
             refreshLockoutCountdown(targetId)
             return
@@ -509,7 +517,7 @@ class RelGraphViewModel(
             activateUnlockedProfile(profile)
         } else {
             val updated = repository.recordFailedPin(targetId)
-            if (updated.isLockedOut(System.currentTimeMillis())) {
+            if (updated.isLockedOut(repository.monotonicNowMs())) {
                 _uiState.update { it.copy(pinError = "Too many attempts. Locked for 30 seconds.") }
                 refreshLockoutCountdown(targetId)
             } else {
@@ -529,8 +537,15 @@ class RelGraphViewModel(
     }
 
     private fun activateUnlockedProfile(profile: UserProfile) {
+        // Cancel stale jobs from the previous profile so nothing leaks across profile switch
+        layoutJob?.cancel()
+        inferenceJob?.cancel()
+        promptOnNextPredictionPass = false
+        knownHighKeysBeforeAction = emptySet()
+
         repository.setActiveProfileId(profile.id)
         val workspaceChanged = activeWorkspaceIdFlow.value != profile.workspaceId
+        val profileChanged = activeProfileIdFlow.value != profile.id
         activeWorkspaceIdFlow.value = profile.workspaceId
         activeProfileIdFlow.value = profile.id
         _uiState.update { state ->
@@ -545,6 +560,14 @@ class RelGraphViewModel(
                 selectedNodeId = if (workspaceChanged) null else state.selectedNodeId,
                 highlightedPath = if (workspaceChanged) null else state.highlightedPath,
                 filter = if (workspaceChanged) GraphFilter() else state.filter,
+                predictedRelations = if (profileChanged || workspaceChanged) emptyList() else state.predictedRelations,
+                dismissedPredictionKeys = if (profileChanged) emptySet() else state.dismissedPredictionKeys,
+                creationBatches = if (profileChanged) emptyList() else state.creationBatches,
+                showPredictionsSheet = false,
+                familyWizardSeedDraft = null,
+                lastNodeMergeSummary = null,
+                importState = ImportUiState(),
+                isActionBusy = false,
                 fitAllRequestToken = state.fitAllRequestToken + 1
             )
         }
@@ -554,7 +577,7 @@ class RelGraphViewModel(
     private fun refreshLockoutCountdown(profileId: String) {
         lockoutTimerJob?.cancel()
         val initial = repository.getLockoutSnapshot(profileId)
-        val now = System.currentTimeMillis()
+        val now = repository.monotonicNowMs()
         if (!initial.isLockedOut(now)) {
             _uiState.update { it.copy(pinLockoutRemainingSec = 0) }
             return
@@ -562,7 +585,7 @@ class RelGraphViewModel(
         lockoutTimerJob = viewModelScope.launch {
             while (true) {
                 val remaining = repository.getLockoutSnapshot(profileId)
-                    .remainingLockoutSeconds(System.currentTimeMillis())
+                    .remainingLockoutSeconds(repository.monotonicNowMs())
                 _uiState.update { it.copy(pinLockoutRemainingSec = remaining) }
                 if (remaining <= 0) {
                     _uiState.update { it.copy(pinError = null) }
@@ -1140,63 +1163,98 @@ class RelGraphViewModel(
         _uiState.update { it.copy(showPredictionsSheet = false) }
     }
 
+    fun toggleLowPowerGraphMode(enabled: Boolean) {
+        repository.setLowPowerGraphMode(enabled)
+        _uiState.update { it.copy(lowPowerGraphMode = enabled) }
+    }
+
     fun acceptPrediction(prediction: PredictedRelation, overrideEdge: RelationEdge? = null) {
         val workspaceId = _uiState.value.activeProfile?.workspaceId ?: return
+        if (_uiState.value.isActionBusy) return
+        _uiState.update { it.copy(isActionBusy = true) }
         viewModelScope.launch {
-            val overrides = if (overrideEdge != null) mapOf(prediction.canonicalKey to overrideEdge) else emptyMap()
-            val added = repository.acceptPredictions(workspaceId, listOf(prediction), overrides)
-            if (added > 0) {
-                _events.tryEmit(UiEvent.ShowMessage("Accepted predicted relation."))
-            } else {
-                _events.tryEmit(UiEvent.ShowMessage("Relation already exists or would create a cycle."))
+            try {
+                val overrides = if (overrideEdge != null) mapOf(prediction.canonicalKey to overrideEdge) else emptyMap()
+                val added = repository.acceptPredictions(workspaceId, listOf(prediction), overrides)
+                if (added > 0) {
+                    _events.tryEmit(UiEvent.ShowMessage("Accepted predicted relation."))
+                } else {
+                    _events.tryEmit(UiEvent.ShowMessage("Relation already exists or would create a cycle."))
+                }
+            } finally {
+                _uiState.update { it.copy(isActionBusy = false) }
             }
         }
     }
 
     fun acceptAllHighPredictions() {
         val workspaceId = _uiState.value.activeProfile?.workspaceId ?: return
+        if (_uiState.value.isActionBusy) return
         val highs = _uiState.value.predictedRelations.filter { it.confidence == PredictionConfidence.HIGH }
         if (highs.isEmpty()) return
+        _uiState.update { it.copy(isActionBusy = true) }
         viewModelScope.launch {
-            val added = repository.acceptPredictions(workspaceId, highs)
-            _events.tryEmit(UiEvent.ShowMessage("Accepted $added high-confidence relation(s)."))
+            try {
+                val added = repository.acceptPredictions(workspaceId, highs)
+                _events.tryEmit(UiEvent.ShowMessage("Accepted $added high-confidence relation(s)."))
+            } finally {
+                _uiState.update { it.copy(isActionBusy = false) }
+            }
         }
     }
 
     fun dismissPrediction(prediction: PredictedRelation) {
         val profileId = _uiState.value.activeProfileId ?: return
+        if (_uiState.value.isActionBusy) return
+        _uiState.update { it.copy(isActionBusy = true) }
         viewModelScope.launch {
-            repository.dismissPrediction(profileId, prediction.canonicalKey)
-            _events.tryEmit(UiEvent.ShowMessage("Prediction dismissed."))
+            try {
+                repository.dismissPrediction(profileId, prediction.canonicalKey)
+                _events.tryEmit(UiEvent.ShowMessage("Prediction dismissed."))
+            } finally {
+                _uiState.update { it.copy(isActionBusy = false) }
+            }
         }
     }
 
-    // --- Family Builder Batches & Undo ---
+    // --- Family Builder Batches & Undo (double-tap guarded) ---
     fun commitFamilyBatch(preview: FamilyPlanPreview) {
         val profile = _uiState.value.activeProfile ?: return
+        if (_uiState.value.isActionBusy) return
+        _uiState.update { it.copy(isActionBusy = true) }
         knownHighKeysBeforeAction = _uiState.value.predictedRelations
             .filter { it.confidence == PredictionConfidence.HIGH }
             .mapTo(mutableSetOf()) { it.canonicalKey }
         promptOnNextPredictionPass = true
         viewModelScope.launch {
-            val batch = repository.commitFamilyBatch(profile.id, profile.workspaceId, preview)
-            _events.tryEmit(
-                UiEvent.ShowUndoBatch(
-                    message = "Saved ${batch.label} (${batch.createdNodeIds.size} people, ${batch.createdEdgeIds.size} links)",
-                    batchId = batch.batchId
+            try {
+                val batch = repository.commitFamilyBatch(profile.id, profile.workspaceId, preview)
+                _events.tryEmit(
+                    UiEvent.ShowUndoBatch(
+                        message = "Saved ${batch.label} (${batch.createdNodeIds.size} people, ${batch.createdEdgeIds.size} links)",
+                        batchId = batch.batchId
+                    )
                 )
-            )
-            _events.tryEmit(UiEvent.NavigateToGraph(fitAll = true))
+                _events.tryEmit(UiEvent.NavigateToGraph(fitAll = true))
+            } finally {
+                _uiState.update { it.copy(isActionBusy = false) }
+            }
         }
     }
 
     fun undoBatch(batchId: String) {
+        if (_uiState.value.isActionBusy) return
+        _uiState.update { it.copy(isActionBusy = true) }
         viewModelScope.launch {
-            val removed = repository.undoBatch(batchId)
-            if (removed != null) {
-                _events.tryEmit(
-                    UiEvent.ShowMessage("Undid batch (removed ${removed.first} people, ${removed.second} links).")
-                )
+            try {
+                val removed = repository.undoBatch(batchId)
+                if (removed != null) {
+                    _events.tryEmit(
+                        UiEvent.ShowMessage("Undid batch (removed ${removed.first} people, ${removed.second} links).")
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isActionBusy = false) }
             }
         }
     }

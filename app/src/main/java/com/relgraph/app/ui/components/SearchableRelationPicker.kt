@@ -51,8 +51,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -195,13 +199,29 @@ fun SearchableRelationPickerSheet(
             allTypes.map { it.category }.distinct().sorted()
     }
 
-    val filtered = remember(query, allTypes, selectedCategory, recentIds) {
-        RelationSearchEngine.filterAndRankRelations(
-            query = query,
+    // Debounced off-main-thread search/ranking so rapid typing never drops frames
+    val filtered by produceState(
+        initialValue = RelationSearchEngine.filterAndRankRelations(
+            query = "",
             allTypes = allTypes,
             selectedCategory = selectedCategory,
             recentIds = recentIds
-        )
+        ),
+        key1 = query,
+        key2 = selectedCategory,
+        key3 = allTypes
+    ) {
+        if (query.isNotEmpty()) {
+            delay(130L)
+        }
+        value = withContext(Dispatchers.Default) {
+            RelationSearchEngine.filterAndRankRelations(
+                query = query,
+                allTypes = allTypes,
+                selectedCategory = selectedCategory,
+                recentIds = recentIds
+            )
+        }
     }
 
     val recentItems = remember(recentIds, allTypes) {
@@ -336,7 +356,11 @@ fun SearchableRelationPickerSheet(
                         .height(320.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(filtered, key = { it.id }) { item ->
+                    items(
+                        items = filtered,
+                        key = { it.id },
+                        contentType = { "relation_item" }
+                    ) { item ->
                         val isSelected = item.id == selectedId
                         Surface(
                             shape = RoundedCornerShape(12.dp),

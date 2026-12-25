@@ -16,7 +16,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         DismissedPredictionEntity::class,
         CreationBatchEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class RelGraphDatabase : RoomDatabase() {
@@ -61,6 +61,15 @@ abstract class RelGraphDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_person_nodes_batchId` ON `person_nodes` (`batchId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_relation_edges_sourceId_targetId` ON `relation_edges` (`sourceId`, `targetId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_relation_edges_batchId` ON `relation_edges` (`batchId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_creation_batches_profileId` ON `creation_batches` (`profileId`)")
+            }
+        }
+
         @Volatile
         private var instance: RelGraphDatabase? = null
 
@@ -71,7 +80,7 @@ abstract class RelGraphDatabase : RoomDatabase() {
                     RelGraphDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }

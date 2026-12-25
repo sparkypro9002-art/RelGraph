@@ -40,14 +40,17 @@ object GraphLayoutEngine {
     private const val TREE_HORIZONTAL_SPACING = 210f
     private const val TREE_VERTICAL_SPACING = 210f
     private const val TREE_COMPONENT_GAP = 260f
-    private const val FORCE_MAX_ITERATIONS = 120
+    private const val FORCE_MAX_ITERATIONS = 160
+    private const val FORCE_MAX_BUDGET_MS = 1_500L
+    private const val FORCE_SETTLE_EPSILON = 0.35f
     private const val FORCE_IDEAL_LENGTH = 200f
     private const val SPOUSE_ALIGN_PASSES = 3
 
     fun computeLayout(
         nodes: List<PersonNode>,
         edges: List<RelationEdge>,
-        mode: LayoutMode
+        mode: LayoutMode,
+        pinnedPositions: Map<String, GraphPoint> = emptyMap()
     ): GraphLayoutResult {
         if (nodes.isEmpty()) {
             return GraphLayoutResult(
@@ -61,19 +64,20 @@ object GraphLayoutEngine {
 
         if (sortedNodes.size == 1) {
             val onlyId = sortedNodes[0].id
+            val pt = pinnedPositions[onlyId]?.let { sanitizePoint(it) } ?: GraphPoint(0f, 0f)
             return GraphLayoutResult(
-                positions = mapOf(onlyId to GraphPoint(0f, 0f)),
-                bounds = GraphBounds(0f, 0f, 0f, 0f)
+                positions = mapOf(onlyId to pt),
+                bounds = GraphBounds(pt.x, pt.y, pt.x, pt.y)
             )
         }
 
         val rawPositions = when (mode) {
             LayoutMode.TREE -> computeHierarchicalTreeLayout(sortedNodes, validEdges)
-            LayoutMode.NETWORK -> computeForceDirectedLayout(sortedNodes, validEdges)
+            LayoutMode.NETWORK -> computeForceDirectedLayout(sortedNodes, validEdges, pinnedPositions)
         }
 
-        val sanitized = rawPositions.mapValues { (_, point) ->
-            sanitizePoint(point)
+        val sanitized = rawPositions.mapValues { (id, point) ->
+            sanitizePoint(pinnedPositions[id] ?: point)
         }
         return GraphLayoutResult(
             positions = sanitized,
@@ -282,11 +286,13 @@ object GraphLayoutEngine {
 
     private fun computeForceDirectedLayout(
         nodes: List<PersonNode>,
-        edges: List<RelationEdge>
+        edges: List<RelationEdge>,
+        pinnedPositions: Map<String, GraphPoint> = emptyMap()
     ): Map<String, GraphPoint> {
         val n = nodes.size
         val idToIndex = mutableMapOf<String, Int>()
         nodes.forEachIndexed { idx, node -> idToIndex[node.id] = idx }
+        val isPinned = BooleanArray(n) { idx -> pinnedPositions.containsKey(nodes[idx].id) }
 
         // Deterministic seed strictly derived from sorted node IDs
         var seed = 1125899906842597L
@@ -316,8 +322,9 @@ object GraphLayoutEngine {
                 val theta = 2.0 * PI * localIdx / comp.size.coerceAtLeast(1)
                 val jitterX = (random.nextFloat() - 0.5f) * 24f
                 val jitterY = (random.nextFloat() - 0.5f) * 24f
-                posX[idx] = cx + (cos(theta) * localRadius).toFloat() + jitterX
-                posY[idx] = cy + (sin(theta) * localRadius).toFloat() + jitterY
+                val pinned = pinnedPositions[id]
+                posX[idx] = pinned?.x ?: (cx + (cos(theta) * localRadius).toFloat() + jitterX)
+                posY[idx] = pinned?.y ?: (cy + (sin(theta) * localRadius).toFloat() + jitterY)
             }
         }
 
@@ -333,8 +340,10 @@ object GraphLayoutEngine {
         val k = FORCE_IDEAL_LENGTH
         val kSq = k * k
         val initialTemp = (sqrt(n.toDouble()).toFloat() * 65f).coerceIn(120f, 420f)
+        val deadlineMs = System.nanoTime() / 1_000_000L + FORCE_MAX_BUDGET_MS
 
         for (iter in 0 until FORCE_MAX_ITERATIONS) {
+            if (iter > 10 && (System.nanoTime() / 1_000_000L) >= deadlineMs) break
             dispX.fill(0f)
             dispY.fill(0f)
 
@@ -387,7 +396,9 @@ object GraphLayoutEngine {
             val temp = initialTemp * (1f - progress) * (1f - progress * 0.5f)
             val safeTemp = temp.coerceAtLeast(1f)
 
+            var maxDisplacement = 0f
             for (i in 0 until n) {
+                if (isPinned[i]) continue
                 val dx = dispX[i]
                 val dy = dispY[i]
                 val mag = sqrt(dx * dx + dy * dy)
@@ -395,9 +406,15 @@ object GraphLayoutEngine {
                     val limited = min(mag, safeTemp)
                     posX[i] += (dx / mag) * limited
                     posY[i] += (dy / mag) * limited
+                    if (limited > maxDisplacement) {
+                        maxDisplacement = limited
+                    }
                 }
                 posX[i] = sanitizeCoord(posX[i])
                 posY[i] = sanitizeCoord(posY[i])
+            }
+            if (iter >= 8 && maxDisplacement < FORCE_SETTLE_EPSILON) {
+                break
             }
         }
 

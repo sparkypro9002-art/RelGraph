@@ -118,23 +118,38 @@ fun ProfileSwitcherScreen(
 
     fun launchBiometricPrompt(profile: UserProfile) {
         if (!biometricAvailable || uiState.pinLockoutRemainingSec > 0) return
-        val executor = ContextCompat.getMainExecutor(activity)
-        val prompt = BiometricPrompt(
-            activity,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    super.onAuthenticationSucceeded(result)
-                    viewModel.unlockPendingProfileWithBiometric()
+        try {
+            val executor = ContextCompat.getMainExecutor(activity)
+            val prompt = BiometricPrompt(
+                activity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        super.onAuthenticationSucceeded(result)
+                        viewModel.unlockPendingProfileWithBiometric()
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        super.onAuthenticationError(errorCode, errString)
+                        // Negative button ("Use PIN") and user cancel cleanly stay on PIN keypad
+                        if (errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                            errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                            errorCode != BiometricPrompt.ERROR_CANCELED
+                        ) {
+                            viewModel.clearAllEventsHelper(errString.toString())
+                        }
+                    }
                 }
-            }
-        )
-        val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock ${profile.displayName}")
-            .setSubtitle("Verify to open this offline RelGraph profile")
-            .setNegativeButtonText("Use PIN")
-            .build()
-        prompt.authenticate(info)
+            )
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock ${profile.displayName}")
+                .setSubtitle("Verify to open this offline RelGraph profile")
+                .setNegativeButtonText("Use PIN")
+                .build()
+            prompt.authenticate(info)
+        } catch (_: Exception) {
+            viewModel.clearAllEventsHelper("Biometric unavailable. Please enter your PIN.")
+        }
     }
 
     LaunchedEffect(pendingProfile?.id, pendingProfile?.biometricEnabled, biometricAvailable, uiState.pinLockoutRemainingSec) {
@@ -239,7 +254,11 @@ fun ProfileSwitcherScreen(
                     )
                 }
 
-                items(uiState.profiles, key = { it.id }) { profile ->
+                items(
+                    items = uiState.profiles,
+                    key = { it.id },
+                    contentType = { "profile_card" }
+                ) { profile ->
                     val nodeCount = uiState.workspaceNodeCounts[profile.workspaceId] ?: 0
                     val isShared = (sharedCounts[profile.workspaceId] ?: 1) > 1
                     val workspaceName = uiState.workspaces.firstOrNull { it.id == profile.workspaceId }?.name ?: "Workspace"
@@ -541,7 +560,11 @@ private fun CreateProfileDialog(
 
                 Text("Avatar Color", style = MaterialTheme.typography.labelMedium)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(PROFILE_AVATAR_PALETTE) { hex ->
+                    items(
+                        items = PROFILE_AVATAR_PALETTE,
+                        key = { it },
+                        contentType = { "color_swatch" }
+                    ) { hex ->
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
@@ -787,7 +810,11 @@ private fun EditProfileDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(PROFILE_AVATAR_PALETTE) { hex ->
+                    items(
+                        items = PROFILE_AVATAR_PALETTE,
+                        key = { it },
+                        contentType = { "color_swatch" }
+                    ) { hex ->
                         Box(
                             modifier = Modifier
                                 .size(34.dp)

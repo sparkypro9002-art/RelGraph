@@ -28,7 +28,18 @@ class AvatarStorage(context: Context) {
         }
     }
 
-    private val thumbnailCache = LruCache<String, ImageBitmap>(MAX_CACHE_ENTRIES)
+    private val cacheSizeKb: Int = run {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt().coerceAtLeast(1024)
+        (maxKb / 8).coerceIn(1024, MAX_CACHE_KB)
+    }
+
+    private val thumbnailCache = object : LruCache<String, ImageBitmap>(cacheSizeKb) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int {
+            // Estimate ARGB_8888 bitmap size in KB (always >= 1)
+            val bytes = value.width.toLong() * value.height.toLong() * 4L
+            return (bytes / 1024L).toInt().coerceAtLeast(1)
+        }
+    }
 
     suspend fun saveAvatarFromUri(uri: Uri): String? = withContext(Dispatchers.IO) {
         try {
@@ -146,7 +157,7 @@ class AvatarStorage(context: Context) {
     }
 
     companion object {
-        const val MAX_CACHE_ENTRIES = 40
+        private const val MAX_CACHE_KB = 16 * 1024 // capped at 16 MB or maxMemory()/8
         private const val MAX_SAVE_DIM = 512
         private const val THUMB_DIM = 128
         private const val JPEG_QUALITY = 85

@@ -54,7 +54,8 @@ data class UserProfileEntity(
         )
     ],
     indices = [
-        Index(value = ["workspaceId"])
+        Index(value = ["workspaceId"]),
+        Index(value = ["batchId"])
     ]
 )
 data class PersonNodeEntity(
@@ -102,7 +103,9 @@ data class PersonNodeEntity(
     indices = [
         Index(value = ["workspaceId"]),
         Index(value = ["sourceId"]),
-        Index(value = ["targetId"])
+        Index(value = ["targetId"]),
+        Index(value = ["sourceId", "targetId"]),
+        Index(value = ["batchId"])
     ]
 )
 data class RelationEdgeEntity(
@@ -130,7 +133,12 @@ data class DismissedPredictionEntity(
     val createdAt: Long
 )
 
-@Entity(tableName = "creation_batches")
+@Entity(
+    tableName = "creation_batches",
+    indices = [
+        Index(value = ["profileId"])
+    ]
+)
 data class CreationBatchEntity(
     @PrimaryKey val batchId: String,
     val profileId: String,

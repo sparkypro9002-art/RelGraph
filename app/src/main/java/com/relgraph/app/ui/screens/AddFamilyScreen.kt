@@ -143,6 +143,7 @@ fun AddFamilyScreen(
         if (activePreview != null) {
             FamilyPreviewStep(
                 preview = activePreview,
+                isBusy = uiState.isActionBusy,
                 onEditBack = { previewPlan = null },
                 onSave = {
                     viewModel.commitFamilyBatch(activePreview)
@@ -495,6 +496,7 @@ private fun MemberDraftRow(
 @Composable
 private fun FamilyPreviewStep(
     preview: FamilyPlanPreview,
+    isBusy: Boolean,
     onEditBack: () -> Unit,
     onSave: () -> Unit,
     modifier: Modifier = Modifier
@@ -589,7 +591,7 @@ private fun FamilyPreviewStep(
             }
             Button(
                 onClick = onSave,
-                enabled = preview.nodesToCreate.isNotEmpty() || preview.edgesToCreate.isNotEmpty(),
+                enabled = !isBusy && (preview.nodesToCreate.isNotEmpty() || preview.edgesToCreate.isNotEmpty()),
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))

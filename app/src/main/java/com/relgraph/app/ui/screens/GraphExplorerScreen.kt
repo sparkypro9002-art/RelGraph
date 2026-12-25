@@ -127,17 +127,21 @@ fun GraphExplorerScreen(
         count
     }
 
+    val activeProfileInitials = remember(activeProfile.displayName) {
+        activeProfile.displayName.trim()
+            .split(' ')
+            .filter { it.isNotEmpty() }
+            .take(2)
+            .joinToString("") { it.first().uppercase() }
+            .ifBlank { "P" }
+    }
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
-                    val initials = activeProfile.displayName.trim()
-                        .split(Regex("\\s+"))
-                        .filter { it.isNotEmpty() }
-                        .take(2)
-                        .joinToString("") { it.first().uppercase() }
-                        .ifBlank { "P" }
+                    val initials = activeProfileInitials
                     AssistChip(
                         onClick = onSwitchProfile,
                         label = {
@@ -374,6 +378,7 @@ fun GraphExplorerScreen(
                     centerOnNodeRequest = uiState.centerOnNodeRequest,
                     ghostPredictions = uiState.predictedRelations,
                     showGhostPredictions = uiState.showGhostPredictions,
+                    lowPowerMode = uiState.lowPowerGraphMode,
                     onGhostTap = { pred -> tappedGhost = pred },
                     onNodeTap = { nodeId ->
                         viewModel.selectNode(nodeId)

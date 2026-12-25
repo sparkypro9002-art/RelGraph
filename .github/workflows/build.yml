@@ -24,14 +24,22 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Run tests, lint, and assemble debug APK
-        run: gradle testDebugUnitTest lintDebug assembleDebug --stacktrace
+      - name: Run tests, lint, assemble debug & R8 fast APKs
+        run: gradle testDebugUnitTest lintDebug assembleDebug assembleFast --stacktrace
 
-      - name: Rename debug APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk RelGraph-debug.apk
+      - name: Rename APKs
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk RelGraph-debug.apk
+          cp app/build/outputs/apk/fast/app-fast.apk RelGraph-fast.apk
 
       - name: Upload RelGraph-debug.apk artifact
         uses: actions/upload-artifact@v4
         with:
           name: RelGraph-debug-apk
           path: RelGraph-debug.apk
+
+      - name: Upload RelGraph-fast.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RelGraph-fast-apk
+          path: RelGraph-fast.apk

@@ -277,26 +277,36 @@ object RelationInferenceEngine {
         val predictions = linkedMapOf<String, PredictedRelation>()
         val safePasses = maxPasses.coerceIn(1, MAX_PASSES)
         val safeLimit = maxSuggestions.coerceIn(1, MAX_SUGGESTIONS)
+        val nameCache = nodeMap.mapValues { (_, node) ->
+            node.displayLabel.ifBlank { node.fullName.ifBlank { "Unknown" } }
+        }
 
-        fun nameOf(id: String): String = nodeMap[id]?.displayLabel?.ifBlank { nodeMap[id]?.fullName.orEmpty() } ?: "Unknown"
+        // Memoized ancestor reachability cache invalidated only when a parent edge is added
+        val ancestorCache = mutableMapOf<String, Set<String>>()
 
-        fun isBlockedByCycle(parentId: String, childId: String): Boolean {
-            if (parentId == childId) return true
-            // Check if childId is already an ancestor of parentId in workingParents
-            val visited = mutableSetOf(parentId)
+        fun nameOf(id: String): String = nameCache[id] ?: "Unknown"
+
+        fun ancestorsOf(nodeId: String): Set<String> {
+            ancestorCache[nodeId]?.let { return it }
+            val visited = HashSet<String>()
             val queue = ArrayDeque<String>()
-            queue.addLast(parentId)
+            queue.addLast(nodeId)
             while (queue.isNotEmpty()) {
                 val curr = queue.removeFirst()
                 val parents = workingParents[curr] ?: continue
                 for (anc in parents) {
-                    if (anc == childId) return true
                     if (visited.add(anc)) {
                         queue.addLast(anc)
                     }
                 }
             }
-            return false
+            ancestorCache[nodeId] = visited
+            return visited
+        }
+
+        fun isBlockedByCycle(parentId: String, childId: String): Boolean {
+            if (parentId == childId) return true
+            return childId in ancestorsOf(parentId)
         }
 
         fun evidenceFor(key: String): List<String> {
@@ -477,6 +487,7 @@ object RelationInferenceEngine {
                         if (!isBlockedByCycle(pred.fromId, pred.toId)) {
                             workingParents.getOrPut(pred.toId) { mutableSetOf() }.add(pred.fromId)
                             workingChildren.getOrPut(pred.fromId) { mutableSetOf() }.add(pred.toId)
+                            ancestorCache.clear()
                         }
                     }
                     SemanticRole.FULL_SIBLING -> {

@@ -3,7 +3,14 @@ package com.relgraph.app.data.repository
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.SystemClock
 import androidx.room.withTransaction
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.IOException
 import com.relgraph.app.data.db.CreationBatchEntity
 import com.relgraph.app.data.db.DismissedPredictionEntity
 import com.relgraph.app.data.db.PersonNodeEntity
@@ -55,7 +62,8 @@ class RelGraphRepository(
     private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences("relgraph_prefs", Context.MODE_PRIVATE)
-    private val lockoutTracker = PinLockoutTracker()
+    private val lockoutTracker = PinLockoutTracker(clockMs = { monotonicNowMs() })
+    private val writeMutex = Mutex()
 
     private val workspaceDao = db.workspaceDao()
     private val profileDao = db.userProfileDao()
@@ -65,33 +73,38 @@ class RelGraphRepository(
     private val batchDao = db.creationBatchDao()
 
     fun observeWorkspaces(): Flow<List<Workspace>> =
-        workspaceDao.observeAll().map { list -> list.map { it.toDomain() } }.flowOn(Dispatchers.IO)
+        workspaceDao.observeAll().distinctUntilChanged().map { list -> list.map { it.toDomain() } }.flowOn(Dispatchers.IO)
 
     fun observeProfiles(): Flow<List<UserProfile>> =
-        profileDao.observeAll().map { list -> list.map { it.toDomain() } }.flowOn(Dispatchers.IO)
+        profileDao.observeAll().distinctUntilChanged().map { list -> list.map { it.toDomain() } }.flowOn(Dispatchers.IO)
 
     fun observeWorkspaceNodeCounts(): Flow<Map<String, Int>> =
         nodeDao.observeNodeCounts()
+            .distinctUntilChanged()
             .map { rows -> rows.associate { it.workspaceId to it.nodeCount } }
             .flowOn(Dispatchers.IO)
 
     fun observeNodes(workspaceId: String): Flow<List<PersonNode>> =
         nodeDao.observeByWorkspace(workspaceId)
+            .distinctUntilChanged()
             .map { list -> list.map { it.toDomain() } }
             .flowOn(Dispatchers.IO)
 
     fun observeEdges(workspaceId: String): Flow<List<RelationEdge>> =
         edgeDao.observeByWorkspace(workspaceId)
+            .distinctUntilChanged()
             .map { list -> list.map { it.toDomain() } }
             .flowOn(Dispatchers.IO)
 
     fun observeDismissedPredictionKeys(profileId: String): Flow<Set<String>> =
         dismissedDao.observeKeysByProfile(profileId)
+            .distinctUntilChanged()
             .map { it.toSet() }
             .flowOn(Dispatchers.IO)
 
     fun observeCreationBatches(profileId: String): Flow<List<CreationBatch>> =
         batchDao.observeByProfile(profileId)
+            .distinctUntilChanged()
             .map { list -> list.map { it.toDomain() } }
             .flowOn(Dispatchers.IO)
 
@@ -111,30 +124,32 @@ class RelGraphRepository(
         overrideEdges: Map<String, RelationEdge> = emptyMap()
     ): Int = withContext(Dispatchers.IO) {
         if (predictions.isEmpty()) return@withContext 0
-        val now = System.currentTimeMillis()
-        db.withTransaction {
-            val existing = edgeDao.getByWorkspace(workspaceId).map { it.toDomain() }.toMutableList()
-            val toInsert = mutableListOf<RelationEdgeEntity>()
-            for (pred in predictions) {
-                val baseEdge = overrideEdges[pred.canonicalKey] ?: RelationInferenceEngine.toRelationEdge(
-                    workspaceId = workspaceId,
-                    prediction = pred,
-                    edgeId = UUID.randomUUID().toString(),
-                    origin = RelationEdge.ORIGIN_INFERRED_ACCEPTED,
-                    nowMs = now
-                )
-                val tagged = baseEdge.copy(origin = RelationEdge.ORIGIN_INFERRED_ACCEPTED, batchId = null)
-                val validation = RelationValidator.validate(existing, tagged)
-                if (validation is ValidationResult.Valid) {
-                    existing.add(validation.normalizedEdge)
-                    toInsert.add(validation.normalizedEdge.toEntity())
+        writeMutex.withLock {
+            val now = System.currentTimeMillis()
+            db.withTransaction {
+                val existing = edgeDao.getByWorkspace(workspaceId).map { it.toDomain() }.toMutableList()
+                val toInsert = mutableListOf<RelationEdgeEntity>()
+                for (pred in predictions) {
+                    val baseEdge = overrideEdges[pred.canonicalKey] ?: RelationInferenceEngine.toRelationEdge(
+                        workspaceId = workspaceId,
+                        prediction = pred,
+                        edgeId = UUID.randomUUID().toString(),
+                        origin = RelationEdge.ORIGIN_INFERRED_ACCEPTED,
+                        nowMs = now
+                    )
+                    val tagged = baseEdge.copy(origin = RelationEdge.ORIGIN_INFERRED_ACCEPTED, batchId = null)
+                    val validation = RelationValidator.validate(existing, tagged)
+                    if (validation is ValidationResult.Valid) {
+                        existing.add(validation.normalizedEdge)
+                        toInsert.add(validation.normalizedEdge.toEntity())
+                    }
                 }
+                if (toInsert.isNotEmpty()) {
+                    edgeDao.upsertAll(toInsert)
+                    workspaceDao.touch(workspaceId, now)
+                }
+                toInsert.size
             }
-            if (toInsert.isNotEmpty()) {
-                edgeDao.upsertAll(toInsert)
-                workspaceDao.touch(workspaceId, now)
-            }
-            toInsert.size
         }
     }
 
@@ -143,42 +158,44 @@ class RelGraphRepository(
         workspaceId: String,
         preview: FamilyPlanPreview
     ): CreationBatch = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        val batchId = UUID.randomUUID().toString()
-        val stampedNodes = preview.nodesToCreate.map { it.copy(batchId = batchId, updatedAt = now) }
-        val stampedEdges = preview.edgesToCreate.map { it.copy(batchId = batchId, origin = RelationEdge.ORIGIN_MANUAL) }
+        writeMutex.withLock {
+            val now = System.currentTimeMillis()
+            val batchId = UUID.randomUUID().toString()
+            val stampedNodes = preview.nodesToCreate.map { it.copy(batchId = batchId, updatedAt = now) }
+            val stampedEdges = preview.edgesToCreate.map { it.copy(batchId = batchId, origin = RelationEdge.ORIGIN_MANUAL) }
 
-        val batch = CreationBatch(
-            batchId = batchId,
-            profileId = profileId,
-            label = preview.label,
-            createdNodeIds = stampedNodes.map { it.id },
-            createdEdgeIds = stampedEdges.map { it.id },
-            createdAt = now
-        )
+            val batch = CreationBatch(
+                batchId = batchId,
+                profileId = profileId,
+                label = preview.label,
+                createdNodeIds = stampedNodes.map { it.id },
+                createdEdgeIds = stampedEdges.map { it.id },
+                createdAt = now
+            )
 
-        db.withTransaction {
-            if (stampedNodes.isNotEmpty()) {
-                nodeDao.upsertAll(stampedNodes.map { it.toEntity() })
-            }
-            if (stampedEdges.isNotEmpty()) {
-                val existing = edgeDao.getByWorkspace(workspaceId).map { it.toDomain() }.toMutableList()
-                val validEntities = mutableListOf<RelationEdgeEntity>()
-                for (edge in stampedEdges) {
-                    val result = RelationValidator.validate(existing, edge)
-                    if (result is ValidationResult.Valid) {
-                        existing.add(result.normalizedEdge)
-                        validEntities.add(result.normalizedEdge.toEntity())
+            db.withTransaction {
+                if (stampedNodes.isNotEmpty()) {
+                    nodeDao.upsertAll(stampedNodes.map { it.toEntity() })
+                }
+                if (stampedEdges.isNotEmpty()) {
+                    val existing = edgeDao.getByWorkspace(workspaceId).map { it.toDomain() }.toMutableList()
+                    val validEntities = mutableListOf<RelationEdgeEntity>()
+                    for (edge in stampedEdges) {
+                        val result = RelationValidator.validate(existing, edge)
+                        if (result is ValidationResult.Valid) {
+                            existing.add(result.normalizedEdge)
+                            validEntities.add(result.normalizedEdge.toEntity())
+                        }
+                    }
+                    if (validEntities.isNotEmpty()) {
+                        edgeDao.upsertAll(validEntities)
                     }
                 }
-                if (validEntities.isNotEmpty()) {
-                    edgeDao.upsertAll(validEntities)
-                }
+                batchDao.upsert(batch.toEntity())
+                workspaceDao.touch(workspaceId, now)
             }
-            batchDao.upsert(batch.toEntity())
-            workspaceDao.touch(workspaceId, now)
+            batch
         }
-        batch
     }
 
     /**
@@ -188,26 +205,25 @@ class RelGraphRepository(
      */
     suspend fun undoBatch(batchId: String): Pair<Int, Int>? = withContext(Dispatchers.IO) {
         val avatarsToCheck = mutableListOf<String>()
-        val result = db.withTransaction {
-            val entity = batchDao.getById(batchId) ?: return@withTransaction null
-            val batch = entity.toDomain()
-            var removedEdges = 0
-            var removedNodes = 0
+        val result = writeMutex.withLock {
+            db.withTransaction {
+                val entity = batchDao.getById(batchId) ?: return@withTransaction null
+                val batch = entity.toDomain()
+                var removedEdges = 0
+                var removedNodes = 0
 
-            val existingEdgesById = edgeDao.getByWorkspace(
-                profileDao.getById(batch.profileId)?.workspaceId ?: return@withTransaction null
-            ).associateBy { it.id }
+                // Single profile lookup (eliminated duplicate getById query inside transaction)
+                val workspaceId = profileDao.getById(batch.profileId)?.workspaceId ?: return@withTransaction null
 
-            val safeEdgeIds = batch.createdEdgeIds.filter { id ->
-                existingEdgesById[id]?.batchId == batchId
-            }
-            if (safeEdgeIds.isNotEmpty()) {
-                edgeDao.deleteByIds(safeEdgeIds)
-                removedEdges = safeEdgeIds.size
-            }
+                val existingEdgesById = edgeDao.getByWorkspace(workspaceId).associateBy { it.id }
+                val safeEdgeIds = batch.createdEdgeIds.filter { id ->
+                    existingEdgesById[id]?.batchId == batchId
+                }
+                if (safeEdgeIds.isNotEmpty()) {
+                    edgeDao.deleteByIds(safeEdgeIds)
+                    removedEdges = safeEdgeIds.size
+                }
 
-            val workspaceId = profileDao.getById(batch.profileId)?.workspaceId
-            if (workspaceId != null) {
                 val existingNodesById = nodeDao.getByWorkspace(workspaceId).associateBy { it.id }
                 val safeNodeIds = batch.createdNodeIds.filter { id ->
                     existingNodesById[id]?.batchId == batchId
@@ -221,10 +237,10 @@ class RelGraphRepository(
                     removedNodes = safeNodeIds.size
                 }
                 workspaceDao.touch(workspaceId, System.currentTimeMillis())
-            }
 
-            batchDao.deleteById(batchId)
-            removedNodes to removedEdges
+                batchDao.deleteById(batchId)
+                removedNodes to removedEdges
+            }
         }
 
         for (path in avatarsToCheck.distinct()) {
@@ -339,17 +355,33 @@ class RelGraphRepository(
         prefs.edit().putString(KEY_CUSTOM_TAGS, encoded).apply()
     }
 
-    // Lockout persistence across rotations / restarts
+    fun monotonicNowMs(): Long = SystemClock.elapsedRealtime()
+
+    fun getLowPowerGraphMode(): Boolean = prefs.getBoolean(KEY_LOW_POWER_GRAPH_MODE, false)
+
+    fun setLowPowerGraphMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LOW_POWER_GRAPH_MODE, enabled).apply()
+    }
+
+    // Lockout persistence using monotonic elapsedRealtime() with reboot-safe reset
     fun getLockoutSnapshot(profileId: String): PinLockoutSnapshot {
         val keyAttempts = "lock_attempts_$profileId"
         val keyUntil = "lock_until_$profileId"
+        val nowElapsed = monotonicNowMs()
+        val storedUntil = prefs.getLong(keyUntil, 0L)
+        // If elapsedRealtime wrapped/reset due to device reboot, clear stale future deadline safely
+        val safeUntil = if (storedUntil > nowElapsed + PinSecurity.LOCKOUT_DURATION_MS + 5_000L) {
+            0L
+        } else {
+            storedUntil
+        }
         val saved = PinLockoutSnapshot(
-            failedAttempts = prefs.getInt(keyAttempts, 0),
-            lockoutUntilMs = prefs.getLong(keyUntil, 0L)
+            failedAttempts = if (safeUntil == 0L && storedUntil > 0L) 0 else prefs.getInt(keyAttempts, 0),
+            lockoutUntilMs = safeUntil
         )
         lockoutTracker.restore(profileId, saved)
         val refreshed = lockoutTracker.getSnapshot(profileId)
-        if (refreshed != saved) {
+        if (refreshed.failedAttempts != prefs.getInt(keyAttempts, 0) || refreshed.lockoutUntilMs != storedUntil) {
             persistLockoutSnapshot(profileId, refreshed)
         }
         return refreshed
@@ -716,11 +748,15 @@ class RelGraphRepository(
             val jsonText = MergeAndTransferEngine.encodeToJson(payload, password?.takeIf { it.isNotEmpty() })
             val outputStream = appContext.contentResolver.openOutputStream(uri)
                 ?: return@withContext Result.failure(IllegalStateException("Unable to open destination file."))
-            outputStream.use { stream ->
+            BufferedOutputStream(outputStream).use { stream ->
                 stream.write(jsonText.toByteArray(Charsets.UTF_8))
                 stream.flush()
             }
             Result.success(payload)
+        } catch (_: SecurityException) {
+            Result.failure(IllegalStateException("File permission was revoked. Please choose a save location again."))
+        } catch (e: IOException) {
+            Result.failure(IllegalStateException("Could not write file (storage full or unavailable): ${e.message ?: "I/O error"}"))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -730,8 +766,12 @@ class RelGraphRepository(
         try {
             val inputStream = appContext.contentResolver.openInputStream(uri)
                 ?: return@withContext Result.failure(IllegalStateException("Unable to open selected file."))
-            val bytes = inputStream.use { MergeAndTransferEngine.readBytesWithLimit(it) }
+            val bytes = BufferedInputStream(inputStream).use { MergeAndTransferEngine.readBytesWithLimit(it) }
             MergeAndTransferEngine.parseEnvelope(bytes)
+        } catch (_: SecurityException) {
+            Result.failure(IllegalStateException("File permission was revoked. Please select the file again."))
+        } catch (e: IOException) {
+            Result.failure(IllegalStateException("Could not read selected file: ${e.message ?: "I/O error"}"))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -968,6 +1008,7 @@ class RelGraphRepository(
         private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
         private const val KEY_CUSTOM_TAGS = "custom_circle_tags"
         private const val KEY_CUSTOM_RELATION_TYPES = "custom_relation_types"
+        private const val KEY_LOW_POWER_GRAPH_MODE = "low_power_graph_mode"
         private const val MAX_RECENT_RELATIONS = 8
     }
 }

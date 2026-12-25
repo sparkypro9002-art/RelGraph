@@ -49,8 +49,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -78,13 +82,28 @@ fun SettingsScreen(
     var relSearchQuery by remember { mutableStateOf("") }
     var showCreateCustomRel by remember { mutableStateOf(false) }
 
-    val filteredRelationTypes = remember(relSearchQuery, uiState.allRelationTypes, uiState.recentRelationIds) {
-        RelationSearchEngine.filterAndRankRelations(
-            query = relSearchQuery,
+    val filteredRelationTypes by produceState(
+        initialValue = RelationSearchEngine.filterAndRankRelations(
+            query = "",
             allTypes = uiState.allRelationTypes,
             selectedCategory = null,
             recentIds = uiState.recentRelationIds
-        )
+        ),
+        key1 = relSearchQuery,
+        key2 = uiState.allRelationTypes,
+        key3 = uiState.recentRelationIds
+    ) {
+        if (relSearchQuery.isNotEmpty()) {
+            delay(130L)
+        }
+        value = withContext(Dispatchers.Default) {
+            RelationSearchEngine.filterAndRankRelations(
+                query = relSearchQuery,
+                allTypes = uiState.allRelationTypes,
+                selectedCategory = null,
+                recentIds = uiState.recentRelationIds
+            )
+        }
     }
 
     val biometricAvailable = remember(activity) {
@@ -238,6 +257,25 @@ fun SettingsScreen(
                         Switch(
                             checked = uiState.autoAcceptHighInferred,
                             onCheckedChange = { viewModel.toggleAutoAcceptHighInferred(it) }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Smooth / Low-Power Graph Mode", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Skips dot grid, glows, pulse animations, and zoomed-out labels for 4 GB RAM devices",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = uiState.lowPowerGraphMode,
+                            onCheckedChange = { viewModel.toggleLowPowerGraphMode(it) }
                         )
                     }
                 }

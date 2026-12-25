@@ -166,7 +166,11 @@ fun SuggestedRelationsSheet(
                                     HorizontalDivider(modifier = Modifier.weight(1f))
                                 }
                             }
-                            items(itemsForGroup, key = { it.canonicalKey }) { pred ->
+                            items(
+                                items = itemsForGroup,
+                                key = { it.canonicalKey },
+                                contentType = { "prediction_card" }
+                            ) { pred ->
                                 val fromName = nodeMap[pred.fromId]?.displayLabel ?: "Unknown"
                                 val toName = nodeMap[pred.toId]?.displayLabel ?: "Unknown"
                                 Card(
