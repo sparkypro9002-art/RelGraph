@@ -68,7 +68,20 @@ class PerformanceAndRegressionTest {
             )
             if (edges.size >= 500) break
         }
-        assertTrue(edges.size >= 490)
+        var extra = 0
+        while (edges.size < 500 && extra + 17 < nodeCount) {
+            edges.add(
+                RelationEdge(
+                    id = "e${++eSeq}",
+                    workspaceId = "ws-scale",
+                    sourceId = nodes[extra].id,
+                    targetId = nodes[extra + 17].id,
+                    type = RelationType.COLLEAGUE_OF
+                )
+            )
+            extra++
+        }
+        assertEquals(500, edges.size)
 
         val startMs = System.nanoTime() / 1_000_000L
 
